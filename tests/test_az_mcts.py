@@ -1,4 +1,5 @@
 """az/mcts.py (ネットワークを使う ISMCTS) のテスト"""
+import math
 import random
 
 import numpy as np
@@ -280,3 +281,104 @@ def test_search_result_keeps_prior_without_noise(seed):
     # 事前確率が最大の代表の手は, 番号が最小の合法手を含む
     assert result.prior.max() >= probs.max() - 1e-9
     assert result.prior_agrees() == (int(result.moves[int(np.argmax(result.prior))]) == result.best_move())
+
+
+def test_hand_sampler_matches_conditional_bernoulli():
+    """HandSampler の分布は, 独立な二値の確率を「ちょうど k 枚」で条件付けた分布と一致する (全ての組を数えて比べる)"""
+    import itertools
+    cards = [3, 8, 15, 22, 41]
+    probs = np.array([0.9, 0.5, 0.2, 0.6, 0.05])
+    k = 2
+    weight = {}
+    for combo in itertools.combinations(range(len(cards)), k):
+        w = 1.0
+        for i in range(len(cards)):
+            w *= probs[i] if i in combo else 1 - probs[i]
+        weight[tuple(cards[i] for i in combo)] = w
+    total = sum(weight.values())
+    sampler = mcts.HandSampler(cards, probs, k)
+    rng = random.Random(0)
+    n = 40000
+    counts = {}
+    for _ in range(n):
+        hand = sampler.sample(rng)
+        assert len(hand) == k and len(set(hand)) == k and set(hand) <= set(cards)
+        counts[tuple(hand)] = counts.get(tuple(hand), 0) + 1
+    for combo, w in weight.items():
+        expected = w / total
+        assert abs(counts.get(combo, 0) / n - expected) < 4 * math.sqrt(expected * (1 - expected) / n) + 1e-3
+
+
+def test_hand_sampler_edge_cases():
+    rng = random.Random(0)
+    assert mcts.HandSampler([1, 2, 3], [0.5, 0.5, 0.5], 0).sample(rng) == []
+    assert sorted(mcts.HandSampler([1, 2, 3], [0.1, 0.1, 0.1], 3).sample(rng)) == [1, 2, 3]
+    # 確率がほぼ 1 のカードと ほぼ 0 のカード: 確率の高いカードが選ばれる
+    sampler = mcts.HandSampler(list(range(40)), [1.0 if c in (5, 17, 30) else 0.0 for c in range(40)], 3)
+    for _ in range(50):
+        assert sorted(sampler.sample(rng)) == [5, 17, 30]
+    # 全て同じ確率なら一様に選ぶ
+    sampler = mcts.HandSampler(list(range(10)), [0.3] * 10, 3)
+    freq = np.zeros(10)
+    for _ in range(20000):
+        freq[sampler.sample(rng)] += 1
+    assert np.allclose(freq / 20000, 0.3, atol=0.02)
+    with pytest.raises(ValueError):
+        mcts.HandSampler([1, 2], [0.5, 0.5], 3)
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_belief_world_sampler(seed):
+    state = random_position(seed, max_moves=60)
+    me = state.side_to_move
+    opp = pybl.to_opponent(me)
+    obs = state.observe(me)
+    unseen = [int(c) for c in pybl.CardIterator(obs.unseen_cards)]
+    k = obs.opponent_hand_count
+    favored = unseen[:k]
+    probs = np.zeros(F.NUM_CARDS)
+    probs[unseen] = 0.0
+    probs[favored] = 1.0
+    sample = mcts.belief_world_sampler(obs, probs, random.Random(seed))
+    rng = random.Random(seed)
+    for _ in range(5):
+        world = sample(rng)
+        # 見える情報と合法手は同じで, 相手の手札は確率が 1 のカード
+        assert world.observe(me) == obs
+        assert world.get_legal_moves().tolist() == state.get_legal_moves().tolist()
+        assert sorted(int(c) for c in pybl.CardIterator(world.get_hand(opp))) == sorted(favored)
+        assert world.deck_count == state.deck_count
+        for i in range(pybl.NUM_FLAGS):
+            assert world.get_flag_owner(i) == state.get_flag_owner(i)
+            assert world.get_flag_first_completer(i) == state.get_flag_first_completer(i)
+    # 一様な確率なら, 相手の手札は見えないカードからランダムに選ばれる
+    uniform = np.zeros(F.NUM_CARDS)
+    uniform[unseen] = k / len(unseen)
+    sample = mcts.belief_world_sampler(obs, uniform, random.Random(seed))
+    hands = {int(sample(rng).get_hand(opp)) for _ in range(10)}
+    if 0 < k < len(unseen):
+        assert len(hands) > 1
+    result = mcts.search(obs, UniformEvaluator(), num_simulations=40, batch_size=4, sample_world=sample,
+                         rng=random.Random(seed))
+    assert result.visits.sum() == 40
+
+
+def test_az_belief_move_via_match(tmp_path):
+    torch = pytest.importorskip("torch")
+    from az.model import TokenNet, save_checkpoint
+    from az.hand_predict import build_hand_model
+    import match
+    path = tmp_path / "net.pt"
+    hand_path = tmp_path / "hand.pt"
+    torch.manual_seed(0)
+    save_checkpoint(path, TokenNet(d_model=32, layers=1, heads=2))
+    hand = build_hand_model(None, 32, 1, 2)
+    torch.save({"config": hand.config, "state_dict": hand.state_dict(), "init": None}, hand_path)
+    agent = match.load_agent(f"azb@checkpoint={path},hand_checkpoint={hand_path},num_simulations=16,batch_size=4,"
+                             f"fpu_reduction=0.2")
+    rng = random.Random(0)
+    state = pybl.GameState(seed=5)
+    while not state.is_terminal:
+        move = agent.choose(state.observe(state.side_to_move), rng, state)
+        assert state.is_legal(move)
+        state.play(move)

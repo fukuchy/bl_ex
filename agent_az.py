@@ -2,6 +2,8 @@
 
 az_move (match.py では az): ネットワークを使う ISMCTS (az/mcts.py, AlphaZero 型) で探索して手を選ぶ
 az_policy_move (azp): 探索を行わず, ネットワークの方策だけで手を選ぶ
+az_belief_move (azb): az_move と同じ探索で, 見えないカードを一様に配り直す代わりに,
+    手札の予測ネットワーク (az/hand_predict.py) の確率で相手の手札を選んで配り直す
 az_oracle_move (azo): 診断用. az_move と同じ探索で, 決定化の代わりに本当の相手の手札 (reveal=all なら山札の順番も) を使う
 
 実行時の指定 (match.py / play_vs_agent.py):
@@ -12,6 +14,7 @@ az_oracle_move (azo): 診断用. az_move と同じ探索で, 決定化の代わ�
     python3 match.py 400 azp random -j 8
     python3 match.py 400 azo@checkpoint=checkpoints/pretrain.pt,device=cuda az@checkpoint=checkpoints/pretrain.pt,device=cuda -j 8
     python3 match.py 400 azp@checkpoint=checkpoints/pretrain.pt,temperature=0.5 abdeck -j 8
+    python3 match.py 4000 azb@checkpoint=net.pt,hand_checkpoint=runs/hand/hand.pt,device=cuda az@checkpoint=net.pt,device=cuda -j 8
 
 使い方:
     import pybl
@@ -136,6 +139,65 @@ def az_move(obs: pybl.Observation, checkpoint: str = CHECKPOINT, num_simulations
 
 
 _evaluators = {}
+_hand_models = {}
+
+
+def _evaluator(checkpoint: str, device: str):
+    evaluator = _evaluators.get((checkpoint, device))
+    if evaluator is None:
+        from az.mcts import NetworkEvaluator
+        evaluator = _evaluators[(checkpoint, device)] = NetworkEvaluator(_load(checkpoint, device), device)
+    return evaluator
+
+
+def _load_hand(checkpoint: str, device: str):
+    """手札の予測ネットワークを読み込む (プロセスと装置ごとに1回だけ)"""
+    path = Path(checkpoint)
+    if not path.is_absolute() and not path.exists():
+        path = Path(__file__).resolve().parent / path
+    key = (str(path), device)
+    if key not in _hand_models:
+        import torch
+        from az.hand_predict import load_hand_model
+        torch.set_num_threads(1)
+        _hand_models[key] = load_hand_model(path, device=device)
+    return _hand_models[key]
+
+
+def az_belief_move(obs: pybl.Observation, hand_checkpoint: str, checkpoint: str = CHECKPOINT,
+                   num_simulations: int = NUM_SIMULATIONS, c_puct: float = C_PUCT, batch_size: int = BATCH_SIZE,
+                   fpu: float = 0.0, fpu_reduction: float | None = None, temperature: float = 0.0,
+                   device: str = "cpu", rng: random.Random | None = None):
+    """az_move と同じ探索で, 相手の手札を手札の予測ネットワークの確率で選んで配り直して, 着手を選んで返す.
+
+    1 手ごとに, 見えないカードのそれぞれが相手の手札にある確率を hand_checkpoint のネットワークで 1 回だけ求め,
+    シミュレーションごとにその確率で相手の手札を選ぶ (az.mcts.HandSampler). 残りの見えないカードは山札にする.
+    hand_checkpoint: python -m az.hand_predict ... --out で保存した手札の予測ネットワーク
+    その他の引数は az_move と同じ
+    """
+    if not isinstance(obs, pybl.Observation):
+        raise TypeError("obs must be a pybl.Observation (use GameState.observe())")
+    moves = obs.get_legal_moves()
+    if len(moves) == 0:
+        if obs.is_terminal:
+            raise ValueError("the game is already over")
+        raise ValueError("it is not the observing player's turn")
+    if len(moves) == 1:
+        return moves[0]
+
+    from az.hand_predict import predict_hand
+    from az.mcts import belief_world_sampler, search
+    rng = rng or _default_rng
+    device = _device(device)
+    evaluator = _evaluator(checkpoint, device)
+    probs = predict_hand(_load_hand(hand_checkpoint, device), obs, device=device)
+    result = search(obs, evaluator, num_simulations=int(num_simulations), c_puct=float(c_puct),
+                    batch_size=int(batch_size), fpu=float(fpu),
+                    fpu_reduction=None if fpu_reduction is None else float(fpu_reduction),
+                    sample_world=belief_world_sampler(obs, probs, rng), rng=rng)
+    if len(result.moves) == 1:
+        return pybl.Move(result.moves[0])
+    return pybl.Move(result.sample_move(float(temperature), rng))
 
 
 def az_oracle_move(obs: pybl.Observation, state: pybl.GameState, reveal: str = "hand", checkpoint: str = CHECKPOINT,

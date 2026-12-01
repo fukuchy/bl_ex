@@ -266,6 +266,31 @@ def search_steps(obs: pybl.Observation, num_simulations: int = 200, c_puct: floa
     return SearchResult(root_moves, visits, q_values, policy, root_value, net_prior)
 
 
+def _cards(bits) -> list:
+    return [int(c) for c in pybl.CardIterator(bits)]
+
+
+def _position_parts(state) -> dict:
+    """state から, 見えないカード (相手の手札と山札) 以外の set_position の引数を取り出す"""
+    players = (pybl.FIRST, pybl.SECOND)
+    return {
+        "hands": tuple(_cards(state.get_hand(p)) for p in players),
+        "flags": [tuple([int(c) for c in state.get_flag_cards(i, p)] for p in players) for i in range(F.NUM_FLAGS)],
+        "owners": [None if o == pybl.NULL_PLAYER else o for o in (state.get_flag_owner(i) for i in range(F.NUM_FLAGS))],
+        "completers": [None if c == pybl.NULL_PLAYER else c
+                       for c in (state.get_flag_first_completer(i) for i in range(F.NUM_FLAGS))],
+        "side": state.side_to_move,
+        "first": state.first_player,
+    }
+
+
+def _make_world(parts: dict, hands: tuple, deck: list):
+    world = pybl.GameState()
+    world.set_position(parts["side"], hands, parts["flags"], deck, parts["owners"], parts["completers"],
+                       parts["first"])
+    return world
+
+
 def revealed_world_sampler(state, reveal: str = "hand"):
     """本当の局面 state から, シミュレーションごとの局面を作る関数を返す (診断用. 相手の情報を見る「ずる」をする).
 
@@ -276,23 +301,79 @@ def revealed_world_sampler(state, reveal: str = "hand"):
         return lambda rng: state.copy()
     if reveal != "hand":
         raise ValueError(f"reveal must be 'hand' or 'all': {reveal}")
-    players = (pybl.FIRST, pybl.SECOND)
-    cards = lambda bits: [int(c) for c in pybl.CardIterator(bits)]
-    hands = tuple(cards(state.get_hand(p)) for p in players)
-    flags = [tuple([int(c) for c in state.get_flag_cards(i, p)] for p in players) for i in range(F.NUM_FLAGS)]
-    owners = [None if o == pybl.NULL_PLAYER else o for o in (state.get_flag_owner(i) for i in range(F.NUM_FLAGS))]
-    completers = [None if c == pybl.NULL_PLAYER else c
-                  for c in (state.get_flag_first_completer(i) for i in range(F.NUM_FLAGS))]
-    used = int(state.board_cards) | int(state.get_hand(players[0])) | int(state.get_hand(players[1]))
-    deck = cards(int(pybl.ALL_CARDS) & ~used)
-    side, first = state.side_to_move, state.first_player
+    parts = _position_parts(state)
+    used = int(state.board_cards) | int(state.get_hand(pybl.FIRST)) | int(state.get_hand(pybl.SECOND))
+    deck = _cards(int(pybl.ALL_CARDS) & ~used)
 
     def sample(rng):
         order = list(deck)
         rng.shuffle(order)
-        world = pybl.GameState()
-        world.set_position(side, hands, flags, order, owners, completers, first)
-        return world
+        return _make_world(parts, parts["hands"], order)
+    return sample
+
+
+class HandSampler:
+    """見えないカードから相手の手札 k 枚を選ぶ. 各カードが手札にある確率 probs をもとに,
+    「各カードが独立に確率 p で手札にある」として, 枚数がちょうど k 枚になる条件の下での分布から選ぶ (conditional Bernoulli).
+
+    手札の予測ネットワーク (az/hand_predict.py) はカードごとに独立な二値の確率として学習しているので,
+    それを k 枚という制約と組み合わせる自然な方法. 全てのカードの確率が同じなら, 一様に k 枚を選ぶのと同じになる.
+    cards: 見えないカードの列, probs: それぞれが相手の手札にある確率 (cards と同じ長さ), k: 相手の手札の枚数
+    """
+
+    EPS = 1e-4
+
+    def __init__(self, cards: list, probs, k: int):
+        self.cards = list(cards)
+        n = len(self.cards)
+        if not 0 <= k <= n:
+            raise ValueError(f"k={k} は 0〜{n} にしてください")
+        self.k = k
+        p = np.clip(np.asarray(probs, dtype=np.float64), self.EPS, 1 - self.EPS)
+        odds = p / (1 - p)
+        odds = odds / np.exp(np.log(odds).mean())       # 全体を定数倍しても分布は変わらない (桁あふれを防ぐ)
+        self.odds = odds.tolist()
+        # rest[i][j]: カード i 以降から j 枚を選ぶ全ての組の, オッズの積の合計
+        rest = np.zeros((n + 1, k + 1))
+        rest[n, 0] = 1.0
+        for i in range(n - 1, -1, -1):
+            rest[i, 0] = 1.0
+            rest[i, 1:] = rest[i + 1, 1:] + odds[i] * rest[i + 1, :-1]
+        self.rest = rest.tolist()
+
+    def sample(self, rng: random.Random) -> list:
+        chosen, j = [], self.k
+        rest, odds = self.rest, self.odds
+        for i, card in enumerate(self.cards):
+            if j == 0:
+                break
+            if rng.random() * rest[i][j] < odds[i] * rest[i + 1][j - 1]:
+                chosen.append(card)
+                j -= 1
+        return chosen
+
+
+def belief_world_sampler(obs: pybl.Observation, probs: np.ndarray, rng: random.Random):
+    """相手の手札の確率 probs (60,) で見えないカードを配り直す, シミュレーションごとの局面を作る関数を返す.
+
+    相手の手札は HandSampler で選び, 残りの見えないカードを山札としてランダムな順番に並べる.
+    probs は見えないカード以外は使わない. rng は見えないカード以外の部分を作るのに 1 回だけ使う
+    """
+    me, opp = obs.player, pybl.to_opponent(obs.player)
+    parts = _position_parts(obs.sample_state(seed=rng.getrandbits(64)))
+    unseen = _cards(int(obs.unseen_cards))
+    probs = np.asarray(probs, dtype=np.float64)
+    sampler = HandSampler(unseen, probs[unseen], int(obs.opponent_hand_count))
+    mine = parts["hands"][int(me)]
+
+    def sample(rng):
+        hand = sampler.sample(rng)
+        taken = set(hand)
+        deck = [c for c in unseen if c not in taken]
+        rng.shuffle(deck)
+        hands = [None, None]
+        hands[int(me)], hands[int(opp)] = mine, hand
+        return _make_world(parts, tuple(hands), deck)
     return sample
 
 

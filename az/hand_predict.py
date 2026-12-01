@@ -210,6 +210,36 @@ def _prior_logit(k: np.ndarray, u: np.ndarray) -> np.ndarray:
     return np.log(p / (1 - p)).astype(np.float32)
 
 
+def load_hand_model(path, device="cpu"):
+    """train_and_evaluate (--out) で保存した手札の予測ネットワークを読み込む (推論用)"""
+    import torch
+    checkpoint = torch.load(path, map_location=device, weights_only=False)
+    config = checkpoint["config"]
+    if config.get("kind") != "hand":
+        raise ValueError(f"{path} は手札の予測ネットワークではありません")
+    trunk = dict(config["trunk"])
+    trunk.pop("arch", None)
+    model = build_hand_model(None, trunk["d_model"], trunk["layers"], trunk["heads"])
+    model.load_state_dict(checkpoint["state_dict"])
+    return model.to(device).eval()
+
+
+def predict_hand(model, obs, device="cpu") -> np.ndarray:
+    """obs (手番のプレイヤーの観測) で, 各カードが相手の手札にある確率 (60,) を返す. 見えないカード以外は 0.
+    相手の手札が全て決まる局面 (0 枚, または見えないカードが全て手札) では一様な確率 (0 か 1) を返す"""
+    import torch
+    planes, scalars = F.encode(obs)
+    k, u, unseen = hand_counts(planes[None], scalars[None])
+    if not informative(k, u)[0]:
+        return uniform_probs(k, u, unseen)[0]
+    with torch.no_grad():
+        p = torch.as_tensor(planes[None], device=device).float()
+        s = torch.as_tensor(scalars[None], dtype=torch.float32, device=device)
+        residual = model(p, s).float().cpu().numpy()[0].astype(np.float64)
+    logits = residual + float(_prior_logit(k, u)[0])
+    return np.where(unseen[0], 1.0 / (1.0 + np.exp(-logits)), 0.0)
+
+
 def train_and_evaluate(train: dict, test: dict, *, init=None, d_model=256, layers=6, heads=8, epochs=2,
                        batch_size=1024, lr=5e-4, weight_decay=1e-4, amp=False, augment=True, device=None, seed=0,
                        out=None, log=print) -> list:

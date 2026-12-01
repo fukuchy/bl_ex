@@ -125,3 +125,32 @@ def test_train_and_evaluate_runs(records, tmp_path):
     # 学習前は一様な予測と同じ (追加した層を 0 で初期化している)
     before = logs[1].splitlines()[1].split()
     assert float(before[2]) == pytest.approx(float(before[3]), abs=1e-4)
+
+
+def test_load_and_predict_hand(records, tmp_path):
+    torch = pytest.importorskip("torch")
+    path = tmp_path / "hand.pt"
+    torch.manual_seed(0)
+    model = H.build_hand_model(None, 32, 1, 2)
+    with torch.no_grad():
+        model.head.bias.fill_(0.7)          # 一様な予測からずらす
+    torch.save({"config": model.config, "state_dict": model.state_dict(), "init": None}, path)
+    loaded = H.load_hand_model(path)
+    rng = random.Random(1)
+    state = pybl.GameState(seed=3)
+    checked = 0
+    while not state.is_terminal:
+        obs = state.observe(state.side_to_move)
+        probs = H.predict_hand(loaded, obs)
+        unseen = _bits(obs.unseen_cards)
+        assert probs.shape == (F.NUM_CARDS,)
+        assert (probs[~unseen] == 0).all() and (probs >= 0).all() and (probs <= 1).all()
+        k, u = obs.opponent_hand_count, int(unseen.sum())
+        if 0 < k < u:
+            # 一様な確率のロジットに 0.7 を足したもの
+            p = k / u
+            expected = 1 / (1 + np.exp(-(np.log(p / (1 - p)) + 0.7)))
+            assert np.allclose(probs[unseen], expected, atol=1e-5)
+            checked += 1
+        state.play(rng.choice(state.get_legal_moves().tolist()))
+    assert checked > 5
