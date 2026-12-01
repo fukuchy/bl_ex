@@ -154,3 +154,75 @@ def test_load_and_predict_hand(records, tmp_path):
             checked += 1
         state.play(rng.choice(state.get_legal_moves().tolist()))
     assert checked > 5
+
+
+def records_with_ages(num_games: int, seed: int = 0) -> tuple:
+    """random_records と同じ記録と, 各局面で盤面の各カードが何手前に置かれたかの本当の値 (N, 60)"""
+    rng = random.Random(seed)
+    planes, games, ages = [], [], []
+    for g in range(num_games):
+        state = pybl.GameState(seed=rng.getrandbits(64))
+        order = []                                  # 置かれた順のカード
+        while not state.is_terminal:
+            player = state.side_to_move
+            obs = state.observe(player)
+            legal = obs.get_legal_moves().tolist()
+            if len(legal) > 1:
+                p, _ = F.encode(obs)
+                planes.append(p.astype(np.uint8))
+                games.append(g)
+                a = np.full(F.NUM_CARDS, H.NOT_PLACED, dtype=np.int32)
+                for i, card in enumerate(order):
+                    a[card] = len(order) - 1 - i
+                ages.append(a)
+            move = rng.choice(legal)
+            if move != pybl.PASS_MOVE:
+                order.append(int(pybl.move_card(move)))
+            state.play(move)
+    return np.array(planes), np.array(games), np.array(ages)
+
+
+def test_placement_ages_match_true_order():
+    planes, games, truth = records_with_ages(40)
+    ages = H.placement_ages(planes, games).astype(np.int32)
+    assert ((ages == H.NOT_PLACED) == (truth == H.NOT_PLACED)).all()
+    on = truth != H.NOT_PLACED
+    # 選択の余地が無い局面は記録されないので, 2 枚が同時に現れたときだけ 1 手ずれる
+    assert (ages[on] == truth[on]).mean() > 0.97
+    assert ((truth[on] - ages[on]) >= 0).all() and ((truth[on] - ages[on]) <= 1).all()
+    # 直前に置かれたカードは何手前 0 で, 1 局面に 1 枚以上ある (初手の局面を除く)
+    assert ((ages == 0).sum(axis=1) >= 1)[on.any(axis=1)].all()
+
+
+def test_placement_ages_follow_symmetry(records):
+    planes, _, games, _ = records
+    ages = H.placement_ages(planes, games)
+    sym = F.Symmetry((3, 1, 5, 0, 2, 4), mirror=True)
+    assert (H.placement_ages(sym.planes(planes), games) == ages[:, sym._card_inv]).all()
+
+
+def test_train_with_history_runs(records, tmp_path):
+    torch = pytest.importorskip("torch")
+    planes, scalars, games, _ = records
+    labels, valid = H.opponent_hand_labels(planes, scalars, games)
+    k, u, unseen = H.hand_counts(planes, scalars)
+    keep = valid & H.informative(k, u)
+    data = {"planes": planes[keep], "scalars": scalars[keep], "labels": labels[keep], "k": k[keep], "u": u[keep],
+            "unseen": unseen[keep], "ages": H.placement_ages(planes, games)[keep],
+            "deck": np.rint(scalars[keep, F.SCALAR_DECK] * 46).astype(int)}
+    logs = []
+    path = tmp_path / "hand.pt"
+    H.train_and_evaluate(data, data, d_model=32, layers=1, heads=2, epochs=1, batch_size=64, history=True,
+                         device="cpu", out=path, log=logs.append)
+    before = logs[1].splitlines()[1].split()
+    assert float(before[2]) == pytest.approx(float(before[3]), abs=1e-4)
+    model = H.load_hand_model(path)
+    assert model.history
+    state = pybl.GameState(seed=2)
+    for _ in range(10):
+        state.play(state.get_legal_moves()[0])
+    obs = state.observe(state.side_to_move)
+    probs = H.predict_hand(model, obs, ages=np.full(F.NUM_CARDS, H.NOT_PLACED, dtype=np.uint8))
+    assert probs.shape == (F.NUM_CARDS,)
+    with pytest.raises(ValueError):
+        H.predict_hand(model, obs)

@@ -24,7 +24,12 @@
     python -m az.hand_predict --train runs/az8/data/gen_009[1-8] --test runs/az8/data/gen_0099 runs/az8/data/gen_0100 \\
         --init runs/az8/checkpoints/gen_0082.pt --epochs 2 --amp --out runs/hand/hand.pt
 
-ネットワークの入力には着手の順番が無いので, 測れるのは盤面と手札から推測できる分だけ (推測できる量の下限).
+--history を付けると, 盤面の各カードが何手前に置かれたか (置いた順番) もネットワークに入れる.
+置いた順番は, 同じ局の棋譜の盤面の差分から復元する (placement_ages). 付けない場合, 測れるのは盤面と手札から
+推測できる分だけ (推測できる量の下限).
+
+    python -m az.hand_predict --train ... --test ... --init runs/az8/checkpoints/gen_0082.pt --epochs 2 --amp \\
+        --history --out runs/hand/hand_hist.pt
 
 bl_ex のディレクトリで実行する.
 """
@@ -40,6 +45,9 @@ import numpy as np
 from az import features as F
 
 LOG2 = math.log(2.0)
+NOT_PLACED = 255                                                    # placement_ages で盤面に無いカード
+AGE_BUCKETS = ((0, 0), (1, 1), (2, 2), (3, 3), (4, 5), (6, 9), (10, 254))   # 何手前に置かれたかの区分
+NUM_HISTORY_FEATURES = 2 + len(AGE_BUCKETS)                         # 盤面にあるか, 何手前 / 40, 区分の one-hot
 PHASES = (("序盤", 31, 46), ("中盤", 16, 30), ("終盤", 0, 15))     # 山札の枚数の範囲
 _KEYS = ("planes", "scalars", "games")
 
@@ -57,11 +65,33 @@ def load_records(directories: list, max_files: int = 0, seed: int = 0) -> dict:
             with np.load(path) as z:
                 part = {k: z[k] for k in _KEYS}
             part["games"] = part["games"].astype(np.int64) + offset
+            part["ages"] = placement_ages(part["planes"], part["games"])
             offset = int(part["games"].max()) + 1
             parts.append(part)
     if not parts:
         raise SystemExit(f"データが見つかりません: {', '.join(map(str, directories))}")
-    return {k: np.concatenate([p[k] for p in parts]) for k in _KEYS}
+    return {k: np.concatenate([p[k] for p in parts]) for k in _KEYS + ("ages",)}
+
+
+def placement_ages(planes: np.ndarray, games: np.ndarray) -> np.ndarray:
+    """各局面で, 盤面の各カードが何手前に置かれたか (N, 60) uint8. 0 は直前の手 (相手が最後に置いたカード).
+    盤面に無いカードは NOT_PLACED. 同じ局の記録は棋譜の順に並んでいるものとする.
+
+    何手前 = 今の盤面のカードの枚数 − そのカードが現れた記録での盤面のカードの枚数 (パスは数えない).
+    選択の余地が無い局面は記録されないので, 2 枚が同時に現れた場合は, 2 枚とも後の方の順番にする
+    """
+    n = len(games)
+    board = planes.reshape(n, F.NUM_PLANES, F.NUM_CARDS)[:, F.PLANE_MY_FLAG:].astype(bool).any(axis=1)
+    count = board.sum(axis=1).astype(np.int32)
+    new_game = np.r_[True, games[1:] != games[:-1]]
+    previous = np.vstack([np.zeros((1, F.NUM_CARDS), dtype=bool), board[:-1]])
+    previous[new_game] = False
+    appear = board & ~previous
+    # そのカードが最後に現れた記録の番号 (カードは盤面から消えないので, 同じ局ではそれが現れた記録)
+    index = np.where(appear, np.arange(n, dtype=np.int32)[:, None], -1)
+    np.maximum.accumulate(index, axis=0, out=index)
+    ages = count[:, None] - count[np.maximum(index, 0)]
+    return np.where(board, np.clip(ages, 0, NOT_PLACED - 1), NOT_PLACED).astype(np.uint8)
 
 
 def opponent_hand_labels(planes: np.ndarray, scalars: np.ndarray, games: np.ndarray) -> tuple:
@@ -169,12 +199,23 @@ def prepare(directories: list, max_files: int, seed: int, log=print) -> dict:
     log(f"  {', '.join(Path(d).name for d in directories)}: 局面 {len(valid)}, 正解を復元 {int(valid.sum())} "
         f"({valid.mean() * 100:.1f}%), 手札が決まっていない局面 {int(keep.sum())}")
     return {"planes": data["planes"][keep], "scalars": data["scalars"][keep], "labels": labels[keep],
-            "k": k[keep], "u": u[keep], "unseen": unseen[keep],
+            "k": k[keep], "u": u[keep], "unseen": unseen[keep], "ages": data["ages"][keep],
             "deck": np.rint(data["scalars"][keep, F.SCALAR_DECK] * 46).astype(int)}
 
 
-def build_hand_model(init: str | None, d_model: int, layers: int, heads: int):
-    """TokenNet の本体と, 各カードのトークンから相手の手札にある確率のロジットを出す層"""
+def history_features(ages):
+    """placement_ages の値 (B, 60) (torch の整数) → カードのトークンに足す特徴 (B, 60, NUM_HISTORY_FEATURES)"""
+    import torch
+    on = ages < NOT_PLACED
+    a = torch.where(on, ages.long(), torch.zeros_like(ages, dtype=torch.long))
+    columns = [on, a.float() / 40.0 * on]
+    columns += [on & (a >= lo) & (a <= hi) for lo, hi in AGE_BUCKETS]
+    return torch.stack([c.float() for c in columns], dim=-1)
+
+
+def build_hand_model(init: str | None, d_model: int, layers: int, heads: int, history: bool = False):
+    """TokenNet の本体と, 各カードのトークンから相手の手札にある確率のロジットを出す層.
+    history なら, 盤面の各カードが何手前に置かれたか (history_features) をカードのトークンに足す層を加える (0 で初期化)"""
     import torch
     from torch import nn
     from az.model import TokenNet, load_checkpoint
@@ -191,15 +232,27 @@ def build_hand_model(init: str | None, d_model: int, layers: int, heads: int):
         def __init__(self):
             super().__init__()
             self.trunk = trunk
-            self.config = {"kind": "hand", "trunk": trunk.config}
-            self.head = nn.Linear(trunk.config["d_model"], 1)
+            self.config = {"kind": "hand", "trunk": trunk.config, "history": bool(history)}
+            self.history = bool(history)
+            d = trunk.config["d_model"]
+            self.head = nn.Linear(d, 1)
             nn.init.zeros_(self.head.weight)
             nn.init.zeros_(self.head.bias)
+            if self.history:
+                self.history_embed = nn.Linear(NUM_HISTORY_FEATURES, d)
+                nn.init.zeros_(self.history_embed.weight)
+                nn.init.zeros_(self.history_embed.bias)
 
-        def forward(self, planes, scalars):
-            """→ 各カードのロジットの, 一様な確率のロジットからの差 (B, 60)"""
+        def forward(self, planes, scalars, ages=None):
+            """→ 各カードのロジットの, 一様な確率のロジットからの差 (B, 60). ages: placement_ages の値 (history のとき必須)"""
             t = self.trunk
-            h = t.norm(t.encoder(t.tokens(planes, scalars)))[:, :F.NUM_CARDS]
+            tokens = t.tokens(planes, scalars)
+            if self.history:
+                if ages is None:
+                    raise ValueError("history のネットワークには ages が必要です")
+                extra = self.history_embed(history_features(ages).to(tokens.dtype))
+                tokens = torch.cat([tokens[:, :F.NUM_CARDS] + extra, tokens[:, F.NUM_CARDS:]], 1)
+            h = t.norm(t.encoder(tokens))[:, :F.NUM_CARDS]
             return self.head(h).squeeze(-1)
 
     return HandNet()
@@ -219,14 +272,15 @@ def load_hand_model(path, device="cpu"):
         raise ValueError(f"{path} は手札の予測ネットワークではありません")
     trunk = dict(config["trunk"])
     trunk.pop("arch", None)
-    model = build_hand_model(None, trunk["d_model"], trunk["layers"], trunk["heads"])
+    model = build_hand_model(None, trunk["d_model"], trunk["layers"], trunk["heads"], config.get("history", False))
     model.load_state_dict(checkpoint["state_dict"])
     return model.to(device).eval()
 
 
-def predict_hand(model, obs, device="cpu") -> np.ndarray:
+def predict_hand(model, obs, device="cpu", ages=None) -> np.ndarray:
     """obs (手番のプレイヤーの観測) で, 各カードが相手の手札にある確率 (60,) を返す. 見えないカード以外は 0.
-    相手の手札が全て決まる局面 (0 枚, または見えないカードが全て手札) では一様な確率 (0 か 1) を返す"""
+    相手の手札が全て決まる局面 (0 枚, または見えないカードが全て手札) では一様な確率 (0 か 1) を返す.
+    ages: history のネットワークでは, 盤面の各カードが何手前に置かれたか (60,) (placement_ages と同じ形式)"""
     import torch
     planes, scalars = F.encode(obs)
     k, u, unseen = hand_counts(planes[None], scalars[None])
@@ -235,14 +289,15 @@ def predict_hand(model, obs, device="cpu") -> np.ndarray:
     with torch.no_grad():
         p = torch.as_tensor(planes[None], device=device).float()
         s = torch.as_tensor(scalars[None], dtype=torch.float32, device=device)
-        residual = model(p, s).float().cpu().numpy()[0].astype(np.float64)
+        a = None if ages is None else torch.as_tensor(np.asarray(ages, dtype=np.uint8)[None], device=device)
+        residual = model(p, s, a).float().cpu().numpy()[0].astype(np.float64)
     logits = residual + float(_prior_logit(k, u)[0])
     return np.where(unseen[0], 1.0 / (1.0 + np.exp(-logits)), 0.0)
 
 
 def train_and_evaluate(train: dict, test: dict, *, init=None, d_model=256, layers=6, heads=8, epochs=2,
-                       batch_size=1024, lr=5e-4, weight_decay=1e-4, amp=False, augment=True, device=None, seed=0,
-                       out=None, log=print) -> list:
+                       batch_size=1024, lr=5e-4, weight_decay=1e-4, amp=False, augment=True, history=False,
+                       device=None, seed=0, out=None, log=print) -> list:
     """学習し, エポックごとに評価用の局面で report を計算して表示する. 最後のエポックの report を返す"""
     import torch
     import torch.nn.functional as TF
@@ -250,7 +305,7 @@ def train_and_evaluate(train: dict, test: dict, *, init=None, d_model=256, layer
 
     device = torch.device(device) if device else default_device()
     torch.manual_seed(seed)
-    model = build_hand_model(init, d_model, layers, heads).to(device)
+    model = build_hand_model(init, d_model, layers, heads, history).to(device)
     use_amp = amp and device.type == "cuda" and torch.cuda.is_bf16_supported()
 
     def tensors(d):
@@ -258,24 +313,26 @@ def train_and_evaluate(train: dict, test: dict, *, init=None, d_model=256, layer
                 "scalars": torch.as_tensor(d["scalars"], device=device),
                 "labels": torch.as_tensor(d["labels"], device=device),
                 "unseen": torch.as_tensor(d["unseen"], device=device),
+                "ages": torch.as_tensor(d["ages"], device=device) if history else None,
                 "prior": torch.as_tensor(_prior_logit(d["k"], d["u"]), device=device)}
 
     tr, te = tensors(train), tensors(test)
     tables = {key: torch.as_tensor(v, dtype=torch.long, device=device) for key, v in F.symmetry_tables().items()}
     num_sym = len(tables["card"])
 
-    def forward(planes, scalars, prior):
+    def forward(planes, scalars, prior, ages):
         """ロジット (B, 60). 一様な確率のロジット prior (B,) は混合精度でも fp32 で足す"""
         if not use_amp:
-            return model(planes, scalars) + prior[:, None]
+            return model(planes, scalars, ages) + prior[:, None]
         with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
-            residual = model(planes, scalars)
+            residual = model(planes, scalars, ages)
         return residual.float() + prior[:, None]
 
     def batch(d, idx, sym=False):
         b = len(idx)
         planes = d["planes"][idx].float().reshape(b, F.NUM_PLANES, F.NUM_CARDS)
         scalars, labels, unseen = d["scalars"][idx], d["labels"][idx].float(), d["unseen"][idx]
+        ages = d["ages"][idx] if history else None
         if sym:
             s = torch.randint(num_sym, (b,), device=device)
             card = tables["card"][s]
@@ -283,7 +340,9 @@ def train_and_evaluate(train: dict, test: dict, *, init=None, d_model=256, layer
             planes = planes.gather(2, card[:, None, :].expand(b, F.NUM_PLANES, F.NUM_CARDS))
             scalars = scalars.gather(1, tables["scalar"][s])
             labels, unseen = labels.gather(1, card), unseen.gather(1, card)
-        return planes.reshape(b, F.NUM_PLANES, *F.PLANE_SHAPE), scalars, labels, unseen, d["prior"][idx]
+            if history:
+                ages = ages.gather(1, card)
+        return planes.reshape(b, F.NUM_PLANES, *F.PLANE_SHAPE), scalars, labels, unseen, d["prior"][idx], ages
 
     @torch.no_grad()
     def predict_test():
@@ -291,8 +350,8 @@ def train_and_evaluate(train: dict, test: dict, *, init=None, d_model=256, layer
         out_probs = []
         for start in range(0, len(te["labels"]), 4096):
             idx = torch.arange(start, min(start + 4096, len(te["labels"])), device=device)
-            planes, scalars, _, _, prior = batch(te, idx)
-            out_probs.append(torch.sigmoid(forward(planes, scalars, prior)).cpu().numpy())
+            planes, scalars, _, _, prior, ages = batch(te, idx)
+            out_probs.append(torch.sigmoid(forward(planes, scalars, prior, ages)).cpu().numpy())
         model.train()
         return np.concatenate(out_probs)
 
@@ -316,8 +375,8 @@ def train_and_evaluate(train: dict, test: dict, *, init=None, d_model=256, layer
         running = 0.0
         for step in range(steps):
             idx = perm[step * batch_size:(step + 1) * batch_size]
-            planes, scalars, labels, unseen, prior = batch(tr, idx, sym=augment)
-            logits = forward(planes, scalars, prior)
+            planes, scalars, labels, unseen, prior, ages = batch(tr, idx, sym=augment)
+            logits = forward(planes, scalars, prior, ages)
             loss = (TF.binary_cross_entropy_with_logits(logits, labels, reduction="none") * unseen).sum() / unseen.sum()
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
@@ -349,6 +408,7 @@ def main():
     parser.add_argument("--max-files", type=int, default=0, help="各ディレクトリから読み込むファイルの数 (0 で全て)")
     parser.add_argument("--no-augment", action="store_true")
     parser.add_argument("--amp", action="store_true", help="混合精度 (bf16) で学習する")
+    parser.add_argument("--history", action="store_true", help="盤面の各カードが何手前に置かれたかもネットワークに入れる")
     parser.add_argument("--device", default=None)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", default=None, help="学習したネットワークの保存先")
@@ -359,8 +419,8 @@ def main():
     test = prepare(args.test, args.max_files, args.seed)
     train_and_evaluate(train, test, init=args.init, d_model=args.d_model, layers=args.layers, heads=args.heads,
                        epochs=args.epochs, batch_size=args.batch_size, lr=args.lr, weight_decay=args.weight_decay,
-                       amp=args.amp, augment=not args.no_augment, device=args.device, seed=args.seed, out=args.out,
-                       log=lambda text: print(text, flush=True))
+                       amp=args.amp, augment=not args.no_augment, history=args.history, device=args.device,
+                       seed=args.seed, out=args.out, log=lambda text: print(text, flush=True))
 
 
 if __name__ == "__main__":
