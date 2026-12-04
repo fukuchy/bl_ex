@@ -1,6 +1,8 @@
 """学習したネットワーク (az/model.py) で着手を選ぶエージェント.
 
 az_move (match.py では az): ネットワークを使う ISMCTS (az/mcts.py, AlphaZero 型) で探索して手を選ぶ
+    opponent=policy: 相手の手番では木の統計を使わず, ネットワークの方策から手を抽選する (相手は自分の手札を知って指す)
+    num_worlds=K (K > 0): PIMC. 見えないカードの配り方を K 通り作り, 配り方ごとに別の木で探索して結果を合計する
 az_policy_move (azp): 探索を行わず, ネットワークの方策だけで手を選ぶ
 az_belief_move (azb): az_move と同じ探索で, 見えないカードを一様に配り直す代わりに,
     手札の予測ネットワーク (az/hand_predict.py) の確率で相手の手札を選んで配り直す
@@ -11,6 +13,8 @@ az_oracle_move (azo): 診断用. az_move と同じ探索で, 決定化の代わ�
     python3 match.py 400 az@checkpoint=checkpoints/pretrain.pt,num_simulations=400,c_puct=2.0 abdeck -j 8
     python3 match.py 400 az@fpu_reduction=0.2,c_puct=1.0 az -j 8
     python3 match.py 400 az@device=cuda abdeck -j 8         # 推論を GPU で行う (auto なら GPU があれば cuda)
+    python3 match.py 4000 az@opponent=policy,device=cuda azp@device=cuda -j 8     # 相手は方策で指す探索
+    python3 match.py 4000 az@num_worlds=8,device=cuda azp@device=cuda -j 8        # PIMC (8 通りの配り方)
     python3 match.py 400 azp random -j 8
     python3 match.py 400 azo@checkpoint=checkpoints/pretrain.pt,device=cuda az@checkpoint=checkpoints/pretrain.pt,device=cuda -j 8
     python3 match.py 400 azp@checkpoint=checkpoints/pretrain.pt,temperature=0.5 abdeck -j 8
@@ -99,7 +103,7 @@ def az_policy_move(obs: pybl.Observation, checkpoint: str = CHECKPOINT, temperat
 def az_move(obs: pybl.Observation, checkpoint: str = CHECKPOINT, num_simulations: int = NUM_SIMULATIONS,
             c_puct: float = C_PUCT, batch_size: int = BATCH_SIZE, fpu: float = 0.0,
             fpu_reduction: float | None = None, temperature: float = 0.0, device: str = "cpu",
-            rng: random.Random | None = None):
+            opponent: str = "tree", num_worlds: int = 0, world: str = "hand", rng: random.Random | None = None):
     """obs (手番のプレイヤーから見える情報) をもとに, ネットワークを使う ISMCTS で着手を選んで返す.
 
     checkpoint: 学習したネットワークのファイル
@@ -110,6 +114,12 @@ def az_move(obs: pybl.Observation, checkpoint: str = CHECKPOINT, num_simulations
     fpu_reduction: 指定すると, 未訪問の手の Q を 訪問済みの手の平均価値 − fpu_reduction × √(訪問済みの手の事前確率の合計) にする
     temperature: 0 なら訪問回数が最大の手, 正なら訪問回数^(1/temperature) に比例した確率で手を選ぶ
     device: 推論に使う装置 (cpu / cuda / auto. auto なら GPU があれば cuda. cuda では半精度で推論する)
+    opponent: 相手の手番の手の選び方. tree なら PUCT (既定), policy なら そのシミュレーションの局面での
+              ネットワークの方策から抽選する
+    num_worlds: 0 なら ISMCTS (既定). 正なら PIMC: 見えないカードの配り方を num_worlds 通り作り, 配り方ごとに
+                別の木で探索して訪問回数を合計する (シミュレーションの回数は木に均等に分ける)
+    world: PIMC で 1 本の木の中で固定するもの. hand なら相手の手札だけ (山札の順番はシミュレーションごとにランダム),
+           all なら山札の順番も
     rng: random.Random を渡すと, 探索と手の選択の全ての乱数をそこから作る (同じシードなら同じ手を返す)
 
     置ける場所が無い場合は pybl.PASS_MOVE を返す. 終局している場合は ValueError を送出する.
@@ -124,15 +134,17 @@ def az_move(obs: pybl.Observation, checkpoint: str = CHECKPOINT, num_simulations
     if len(moves) == 1:
         return moves[0]
 
-    from az.mcts import NetworkEvaluator, search
+    from az.mcts import pimc_search, search
     rng = rng or _default_rng
     device = _device(device)
-    evaluator = _evaluators.get((checkpoint, device))
-    if evaluator is None:
-        evaluator = _evaluators[(checkpoint, device)] = NetworkEvaluator(_load(checkpoint, device), device)
-    result = search(obs, evaluator, num_simulations=int(num_simulations), c_puct=float(c_puct),
-                    batch_size=int(batch_size), fpu=float(fpu),
-                    fpu_reduction=None if fpu_reduction is None else float(fpu_reduction), rng=rng)
+    evaluator = _evaluator(checkpoint, device)
+    kwargs = dict(num_simulations=int(num_simulations), c_puct=float(c_puct), batch_size=int(batch_size),
+                  fpu=float(fpu), fpu_reduction=None if fpu_reduction is None else float(fpu_reduction),
+                  opponent=str(opponent), rng=rng)
+    if int(num_worlds) > 0:
+        result = pimc_search(obs, evaluator, num_worlds=int(num_worlds), world=str(world), **kwargs)
+    else:
+        result = search(obs, evaluator, **kwargs)
     if len(result.moves) == 1:
         return pybl.Move(result.moves[0])
     return pybl.Move(result.sample_move(float(temperature), rng))

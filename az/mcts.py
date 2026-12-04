@@ -19,6 +19,16 @@ v1 の ISMCTS (agent_ismcts.py) と同じく, シミュレーションごとに�
     search_steps は評価をジェネレータの外に任せるので, 複数の探索 (自己対戦の複数の局) の葉をまとめて GPU で評価できる.
     同じ葉にシミュレーションが集中しないよう, 評価を待つ間は仮想損失 (N を 1 増やし, 負けとして数える) を加える.
 
+相手の手番の扱い (opponent):
+    tree (既定): 相手の手番も PUCT で選ぶ. 木は全てのシミュレーションで共有するので, 相手の手番のノードの統計には
+                 相手の手札が違う場合の結果が混ざる (相手は自分の手札を知らずに指すプレイヤーとして扱われる)
+    policy: 相手の手番では, そのシミュレーションの局面で相手から見た状態をネットワークで評価し, 方策の確率で手を選ぶ
+            (相手は自分の手札を知って指す. 探索は「方策で指す相手」への最善の手を探すことになる).
+            木の中の相手の手番ごとにネットワークの評価が要るので, 評価の回数は増える
+
+PIMC (pimc_search): 見えないカードの配り方を num_worlds 通り作り, 配り方ごとに別の木で探索して,
+    ルートの訪問回数を合計する. 1 本の木の中では相手の手札が一定なので, 相手の手番の統計が混ざらない
+
 ルート:
     - v1 と同じく, 厳密に同等な手 (フラッグの左右対称・色の入れ替え) を1つの代表にまとめて探索する
     - 自己対戦では, 事前確率にディリクレノイズを混ぜて探索を促す (dirichlet_alpha > 0)
@@ -148,7 +158,7 @@ def run_steps(steps, evaluator):
 def search(obs: pybl.Observation, evaluator, num_simulations: int = 200, c_puct: float = 1.5,
            batch_size: int = 16, fpu: float = 0.0, fpu_reduction: float | None = None, dirichlet_alpha: float = 0.0,
            dirichlet_epsilon: float = 0.25, use_representatives: bool = True, sample_world=None,
-           rng: random.Random | None = None) -> SearchResult:
+           opponent: str = "tree", rng: random.Random | None = None) -> SearchResult:
     """obs (手番のプレイヤーの観測) から ISMCTS で探索し, ルートの統計を返す.
 
     evaluator: (planes, scalars) をまとめて受け取り (方策のロジット, 価値) を返す関数 (NetworkEvaluator など)
@@ -157,13 +167,13 @@ def search(obs: pybl.Observation, evaluator, num_simulations: int = 200, c_puct:
     return run_steps(search_steps(obs, num_simulations=num_simulations, c_puct=c_puct, batch_size=batch_size, fpu=fpu,
                                   fpu_reduction=fpu_reduction, dirichlet_alpha=dirichlet_alpha,
                                   dirichlet_epsilon=dirichlet_epsilon, use_representatives=use_representatives,
-                                  sample_world=sample_world, rng=rng), evaluator)
+                                  sample_world=sample_world, opponent=opponent, rng=rng), evaluator)
 
 
 def search_steps(obs: pybl.Observation, num_simulations: int = 200, c_puct: float = 1.5, batch_size: int = 16,
                  fpu: float = 0.0, fpu_reduction: float | None = None, dirichlet_alpha: float = 0.0,
                  dirichlet_epsilon: float = 0.25, use_representatives: bool = True, sample_world=None,
-                 rng: random.Random | None = None):
+                 opponent: str = "tree", rng: random.Random | None = None):
     """search と同じ探索を, ネットワークの評価を外に任せるジェネレータとして行う.
 
     評価してほしい局面を (planes (B, ...), scalars (B, ...)) として yield し, (方策のロジット (B, 541), 価値 (B,)) を
@@ -179,8 +189,11 @@ def search_steps(obs: pybl.Observation, num_simulations: int = 200, c_puct: floa
     use_representatives: ルートで同等な手を1つの代表にまとめるか
     sample_world: シミュレーションごとの局面を作る関数 (rng → GameState). 省略時は見えないカードを配り直す
                   (determinization). 診断用に, 本当の相手の手札を使う局面などを渡せる (revealed_world_sampler)
-    rng: 乱数 (determinization, ノイズ)
+    opponent: 相手の手番の手の選び方. tree なら PUCT, policy なら そのシミュレーションの局面でのネットワークの方策から抽選
+    rng: 乱数 (determinization, ノイズ, opponent=policy の相手の手の抽選)
     """
+    if opponent not in ("tree", "policy"):
+        raise ValueError(f"opponent must be 'tree' or 'policy': {opponent}")
     rng = rng or random.Random()
     me = obs.player
     classes = _equivalence_classes(obs, use_representatives)
@@ -208,6 +221,10 @@ def search_steps(obs: pybl.Observation, num_simulations: int = 200, c_puct: floa
             work.determinize(me, seed=rng.getrandbits(64))
             return work
     root_masks = F.flag_card_masks(obs)      # フラッグに置かれたカード (determinization で変わらない)
+    if opponent == "policy":
+        yield from _simulate_policy_opponent(root, me, root_moves, root_priors, root_masks, sample_world,
+                                             num_simulations, batch_size, c_puct, fpu, fpu_reduction, rng)
+        return _make_result(classes, root_moves, root, root_value, net_prior)
     done = 0
     while done < num_simulations:
         pending = []        # (葉のノード, 経路, 葉の局面の手番のプレイヤー)
@@ -252,9 +269,19 @@ def search_steps(obs: pybl.Observation, num_simulations: int = 200, c_puct: floa
                 v = float(value)
                 _backup(path, lambda p, v=v, t=to_move: v if p == t else -v, virtual=True)
 
+    return _make_result(classes, root_moves, root, root_value, net_prior)
+
+
+def _make_result(classes: dict, root_moves: list, root, root_value: float, net_prior) -> SearchResult:
     children = [root.children.get(m) for m in root_moves]
     visits = np.array([c.visits if c else 0 for c in children], dtype=np.int64)
     q_values = np.array([c.value_sum / c.visits if c and c.visits else 0.0 for c in children])
+    return _result_from_visits(classes, root_moves, visits, q_values, root_value, net_prior)
+
+
+def _result_from_visits(classes: dict, root_moves: list, visits: np.ndarray, q_values: np.ndarray,
+                        root_value: float, net_prior) -> SearchResult:
+    """ルートの訪問回数と平均価値から SearchResult を作る (root_value は訪問が無い場合に使う)"""
     policy = np.zeros(F.NUM_ACTIONS, dtype=np.float32)
     total = visits.sum()
     if total > 0:
@@ -264,6 +291,139 @@ def search_steps(obs: pybl.Observation, num_simulations: int = 200, c_puct: floa
     if total > 0:
         root_value = float((visits * q_values).sum() / total)
     return SearchResult(root_moves, visits, q_values, policy, root_value, net_prior)
+
+
+def _descend(sim: list, move: int) -> None:
+    """シミュレーション sim = [局面, ノード, 経路, マスク] で move を指し, 子ノードに進む (仮想損失を加える)"""
+    work, node, path, masks = sim
+    mover = work.side_to_move
+    child = node.children.get(move)
+    if child is None:
+        child = Node(move, mover, node)
+        node.children[move] = child
+    work.play(move)
+    if move != _PASS:
+        masks[int(mover) * F.NUM_FLAGS + move % F.NUM_FLAGS] |= 1 << (move // F.NUM_FLAGS)
+    path.append(child)
+    child.visits += 1                   # 仮想損失: 評価を待つ間は負けとして数える
+    child.value_sum -= 1.0
+    sim[1] = child
+
+
+def _advance_policy_opponent(sim: list, root, me, root_moves, root_priors, c_puct, fpu, fpu_reduction):
+    """opponent=policy のシミュレーションを, ネットワークの評価が必要になるか終わるまで進める.
+    返り値: None (終わった), ("leaf", 入力) (新しいノードの評価), ("opponent", 入力) (相手の手を選ぶための評価)"""
+    while True:
+        work, node, path, masks = sim
+        if work.is_terminal:
+            _backup(path, lambda p, s=work: _terminal_value(s, p), virtual=True)
+            return None
+        if node is not root and node.logits is None:
+            if node.visits > 1:         # 同じバッチの別のシミュレーションが評価待ちにしたノード
+                _backup(path, lambda p: 0.0, virtual=True)
+                return None
+            return "leaf", F.encode(work.observe(work.side_to_move), masks)
+        if work.side_to_move != me:
+            legal = work.get_legal_moves()
+            if len(legal) > 1:
+                return "opponent", F.encode(work.observe(work.side_to_move), masks)
+            move = int(legal[0])
+        else:
+            move = _select(node, root, root_moves, root_priors, work, c_puct, fpu, fpu_reduction)
+        _descend(sim, move)
+
+
+def _simulate_policy_opponent(root, me, root_moves, root_priors, root_masks, sample_world, num_simulations: int,
+                              batch_size: int, c_puct: float, fpu: float, fpu_reduction, rng: random.Random):
+    """opponent=policy のシミュレーションを num_simulations 回行う (評価の要求を yield するジェネレータ).
+    同時に進めるシミュレーションは batch_size 個まで. 1 回のシミュレーションで評価を何度も待つことがある"""
+    done = 0
+    active = []
+    while done < num_simulations or active:
+        while len(active) < batch_size and done < num_simulations:
+            done += 1
+            active.append([sample_world(rng), root, [], list(root_masks)])
+        requests, inputs = [], []
+        for sim in active:
+            request = _advance_policy_opponent(sim, root, me, root_moves, root_priors, c_puct, fpu, fpu_reduction)
+            if request is not None:
+                requests.append((sim, request[0]))
+                inputs.append(request[1])
+        active = []
+        if not requests:
+            continue
+        logits, values = yield np.stack([x[0] for x in inputs]), np.stack([x[1] for x in inputs])
+        for (sim, kind), node_logits, value in zip(requests, logits, values):
+            work, node, path, _ = sim
+            if kind == "leaf":
+                if node.logits is None:
+                    node.logits = np.ascontiguousarray(node_logits, dtype=np.float32)
+                v, to_move = float(value), work.side_to_move
+                _backup(path, lambda p, v=v, t=to_move: v if p == t else -v, virtual=True)
+            else:
+                legal = work.get_legal_moves()
+                probs = _softmax(node_logits[legal].astype(np.float64))
+                _descend(sim, int(legal[rng.choices(range(len(legal)), weights=probs)[0]]))
+                active.append(sim)
+
+
+def pimc_search(obs: pybl.Observation, evaluator, num_worlds: int = 8, world: str = "hand", **kwargs) -> SearchResult:
+    """PIMC: 見えないカードの配り方を num_worlds 通り作り, 配り方ごとに別の木で探索して, 結果を合計する.
+    その他の引数は pimc_search_steps と同じ"""
+    return run_steps(pimc_search_steps(obs, num_worlds=num_worlds, world=world, **kwargs), evaluator)
+
+
+def pimc_search_steps(obs: pybl.Observation, num_worlds: int = 8, world: str = "hand", num_simulations: int = 200,
+                      batch_size: int = 16, use_representatives: bool = True, rng: random.Random | None = None,
+                      **kwargs):
+    """pimc_search と同じ探索を, ネットワークの評価を外に任せるジェネレータとして行う (search_steps と同じ形式).
+
+    num_worlds: 配り方の数 (木の数). シミュレーションの回数 num_simulations を木に均等に分ける
+    world: hand なら 1 本の木の中で相手の手札だけを固定し, 山札の順番はシミュレーションごとにランダムにする.
+           all なら山札の順番も固定する
+    batch_size: 全ての木を合わせて, まとめてネットワークで評価する葉の数の目安. 1 本の木では batch_size / num_worlds 個
+                (1 本の木のシミュレーションは少ないので, 1 本で大きなバッチにすると評価待ちのノードに重なって無駄になる)
+    rng: 乱数 (配り方と, 各木の探索の乱数を作る)
+    その他の引数 (c_puct, fpu, fpu_reduction, dirichlet_alpha, opponent など) は search_steps と同じ.
+    全ての木の評価の要求をまとめて 1 回の評価にする
+    """
+    if world not in ("hand", "all"):
+        raise ValueError(f"world must be 'hand' or 'all': {world}")
+    rng = rng or random.Random()
+    num_worlds = max(1, min(int(num_worlds), int(num_simulations)))
+    tree_batch = max(1, int(batch_size) // num_worlds)
+    steps = []
+    for i in range(num_worlds):
+        state = obs.sample_state(seed=rng.getrandbits(64))
+        sims = num_simulations // num_worlds + (1 if i < num_simulations % num_worlds else 0)
+        steps.append(search_steps(obs, num_simulations=sims, batch_size=tree_batch,
+                                  use_representatives=use_representatives,
+                                  sample_world=revealed_world_sampler(state, world),
+                                  rng=random.Random(rng.getrandbits(64)), **kwargs))
+    results = [None] * num_worlds
+    pending = {}
+    for i, step in enumerate(steps):
+        pending[i] = next(step)
+    while pending:
+        order = list(pending)
+        sizes = [len(pending[i][0]) for i in order]
+        logits, values = yield (np.concatenate([pending[i][0] for i in order]),
+                                np.concatenate([pending[i][1] for i in order]))
+        offset = 0
+        for i, size in zip(order, sizes):
+            try:
+                pending[i] = steps[i].send((logits[offset:offset + size], values[offset:offset + size]))
+            except StopIteration as stop:
+                results[i] = stop.value
+                del pending[i]
+            offset += size
+
+    visits = sum(r.visits for r in results)
+    weighted = sum(r.visits * r.q_values for r in results)
+    q_values = np.where(visits > 0, weighted / np.maximum(visits, 1), 0.0)
+    classes = _equivalence_classes(obs, use_representatives)
+    root_value = float(np.mean([r.root_value for r in results]))
+    return _result_from_visits(classes, results[0].moves, visits, q_values, root_value, results[0].prior)
 
 
 def _cards(bits) -> list:

@@ -382,3 +382,160 @@ def test_az_belief_move_via_match(tmp_path):
         move = agent.choose(state.observe(state.side_to_move), rng, state)
         assert state.is_legal(move)
         state.play(move)
+
+
+class CountingEvaluator(UniformEvaluator):
+    """評価した局面の数を数える"""
+
+    def __init__(self):
+        super().__init__()
+        self.positions = 0
+
+    def __call__(self, planes, scalars):
+        self.positions += len(planes)
+        return super().__call__(planes, scalars)
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_policy_opponent_visit_counts_and_virtual_loss(seed, monkeypatch):
+    state = random_position(seed)
+    obs = state.observe(state.side_to_move)
+    roots = []
+    original = mcts.Node
+
+    class RecordingNode(original):
+        __slots__ = ()
+
+        def __init__(self, move, player, parent):
+            super().__init__(move, player, parent)
+            if parent is None:
+                roots.append(self)
+
+    monkeypatch.setattr(mcts, "Node", RecordingNode)
+    evaluator = CountingEvaluator()
+    result = mcts.search(obs, evaluator, num_simulations=150, batch_size=8, opponent="policy",
+                         rng=random.Random(seed))
+    assert result.visits.sum() == 150
+    for node in walk(roots[0]):
+        if node is not roots[0]:
+            assert node.visits >= 1 and abs(node.value_sum) <= node.visits + 1e-9
+    assert max(evaluator.batch_sizes) <= 8
+    # 木の中の相手の手番ごとに評価するので, 評価する局面はシミュレーションの回数より多くなりうる
+    tree = CountingEvaluator()
+    mcts.search(obs, tree, num_simulations=150, batch_size=8, rng=random.Random(seed))
+    assert tree.positions <= 151 < evaluator.positions
+
+
+def test_policy_opponent_samples_from_policy():
+    """相手の手は, そのシミュレーションの局面の方策から抽選する (方策がほぼ決定的なら, その手だけが選ばれる)"""
+    state = random_position(11, max_moves=20)
+    obs = state.observe(state.side_to_move)
+    me = obs.player
+
+    class FavorPass(UniformEvaluator):
+        """相手から見た局面では, 合法手のうち番号が最小の手のロジットを大きくする"""
+        def __call__(self, planes, scalars):
+            logits, values = super().__call__(planes, scalars)
+            return logits - np.arange(F.NUM_ACTIONS, dtype=np.float32) * 50.0, values
+
+    chosen = []
+    original = mcts._descend
+
+    def recording(sim, move):
+        work = sim[0]
+        if work.side_to_move != me and len(work.get_legal_moves()) > 1:
+            chosen.append((move, int(work.get_legal_moves().min())))
+        original(sim, move)
+
+    mcts._descend = recording
+    try:
+        mcts.search(obs, FavorPass(), num_simulations=120, batch_size=4, opponent="policy", rng=random.Random(0))
+    finally:
+        mcts._descend = original
+    assert chosen and all(move == smallest for move, smallest in chosen)
+
+
+def test_policy_opponent_reproducible_and_finds_win():
+    state = random_position(7)
+    obs = state.observe(state.side_to_move)
+    a = mcts.search(obs, UniformEvaluator(), num_simulations=80, opponent="policy", rng=random.Random(3))
+    b = mcts.search(obs, UniformEvaluator(), num_simulations=80, opponent="policy", rng=random.Random(3))
+    assert a.best_move() == b.best_move() and np.array_equal(a.visits, b.visits)
+    for state, winning in find_winning_positions(3):
+        obs = state.observe(state.side_to_move)
+        result = mcts.search(obs, UniformEvaluator(), num_simulations=300, use_representatives=False,
+                             opponent="policy", rng=random.Random(0))
+        assert result.best_move() in winning
+    with pytest.raises(ValueError):
+        mcts.search(obs, UniformEvaluator(), num_simulations=10, opponent="best", rng=random.Random(0))
+
+
+@pytest.mark.parametrize("world", ["hand", "all"])
+@pytest.mark.parametrize("seed", range(4))
+def test_pimc_search(seed, world):
+    state = random_position(seed)
+    obs = state.observe(state.side_to_move)
+    evaluator = UniformEvaluator()
+    result = mcts.pimc_search(obs, evaluator, num_worlds=5, world=world, num_simulations=103, batch_size=4,
+                              rng=random.Random(seed))
+    assert result.visits.sum() == 103
+    assert result.policy.sum() == pytest.approx(1.0, abs=1e-5)
+    # 全ての木の要求をまとめて評価する (1 本の木のバッチは batch_size / 木の数. ルートの評価は木の数だけまとまる)
+    assert max(evaluator.batch_sizes) <= 5
+    single = mcts.search(obs, UniformEvaluator(), num_simulations=10, rng=random.Random(0))
+    assert result.moves == single.moves
+    again = mcts.pimc_search(obs, UniformEvaluator(), num_worlds=5, world=world, num_simulations=103, batch_size=4,
+                             rng=random.Random(seed))
+    assert np.array_equal(again.visits, result.visits)
+    # 木の数はシミュレーションの回数を超えない
+    few = mcts.pimc_search(obs, UniformEvaluator(), num_worlds=8, num_simulations=3, rng=random.Random(seed))
+    assert few.visits.sum() == 3
+
+
+def test_pimc_merges_trees():
+    """PIMC の訪問回数と平均価値は, 各木の結果の合計 (平均価値は訪問回数で重み付けした平均) と一致する"""
+    state = random_position(5)
+    obs = state.observe(state.side_to_move)
+    original = mcts.search_steps
+    results = []
+
+    def recording(*args, **kwargs):
+        result = yield from original(*args, **kwargs)
+        results.append(result)
+        return result
+
+    mcts.search_steps = recording
+    try:
+        merged = mcts.pimc_search(obs, UniformEvaluator(), num_worlds=4, num_simulations=80, rng=random.Random(1))
+    finally:
+        mcts.search_steps = original
+    assert len(results) == 4
+    visits = sum(r.visits for r in results)
+    assert np.array_equal(merged.visits, visits)
+    weighted = sum(r.visits * r.q_values for r in results)
+    assert np.allclose(merged.q_values, np.where(visits > 0, weighted / np.maximum(visits, 1), 0.0))
+    for state, winning in find_winning_positions(3):
+        obs = state.observe(state.side_to_move)
+        result = mcts.pimc_search(obs, UniformEvaluator(), num_worlds=4, num_simulations=300,
+                                  use_representatives=False, rng=random.Random(0))
+        assert result.best_move() in winning
+    with pytest.raises(ValueError):
+        next(mcts.pimc_search_steps(obs, world="deck"))
+
+
+def test_az_move_with_policy_opponent_and_pimc(tmp_path):
+    torch = pytest.importorskip("torch")
+    from az.model import TokenNet, save_checkpoint
+    import match
+    path = tmp_path / "net.pt"
+    torch.manual_seed(0)
+    save_checkpoint(path, TokenNet(d_model=32, layers=1, heads=2))
+    agents = [match.load_agent(f"az@checkpoint={path},num_simulations=16,batch_size=4,opponent=policy"),
+              match.load_agent(f"az@checkpoint={path},num_simulations=16,batch_size=4,num_worlds=4,world=all")]
+    rng = random.Random(0)
+    state = pybl.GameState(seed=5)
+    while not state.is_terminal:
+        agent = agents[state.move_count % 2]
+        move = agent.choose(state.observe(state.side_to_move), rng, state)
+        assert state.is_legal(move)
+        state.play(move)
