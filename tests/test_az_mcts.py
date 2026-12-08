@@ -539,3 +539,63 @@ def test_az_move_with_policy_opponent_and_pimc(tmp_path):
         move = agent.choose(state.observe(state.side_to_move), rng, state)
         assert state.is_legal(move)
         state.play(move)
+
+
+def _small_token_net(torch):
+    from az.model import TokenNet
+    torch.manual_seed(0)
+    return TokenNet(d_model=32, layers=2, heads=2)
+
+
+def test_network_evaluator_precision_on_cpu(monkeypatch):
+    torch = pytest.importorskip("torch")
+    model = _small_token_net(torch)
+    monkeypatch.setenv("BL_PRECISION", "autocast")      # cuda 以外では環境変数を使わない
+    assert mcts.NetworkEvaluator(model, "cpu").precision == "fp32"
+    with pytest.raises(ValueError):
+        mcts.NetworkEvaluator(model, "cpu", precision="bf16")
+    state = random_position(3)
+    planes, scalars = F.encode(state.observe(state.side_to_move))
+    logits, values = mcts.NetworkEvaluator(model, "cpu")(planes[None], scalars[None])
+    assert logits.shape == (1, F.NUM_ACTIONS) and values.shape == (1,)
+    assert logits.dtype == np.float32 and values.dtype == np.float32
+
+
+def test_network_evaluator_fp16_on_cuda(monkeypatch):
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA が無い")
+    from az.bench_infer import masked_probs, random_positions, uses_fast_path
+    model = _small_token_net(torch).to("cuda")
+    planes, scalars, masks = random_positions(64)
+    monkeypatch.delenv("BL_PRECISION", raising=False)
+    fp16 = mcts.NetworkEvaluator(model, "cuda")
+    assert fp16.precision == "fp16"
+    monkeypatch.setenv("BL_PRECISION", "autocast")
+    autocast = mcts.NetworkEvaluator(model, "cuda")
+    assert autocast.precision == "autocast"
+    fp32 = mcts.NetworkEvaluator(model, "cuda", precision="fp32")
+    # fp16 は複製を半精度にするので, 元のネットワーク (azp などと共有) は fp32 のまま
+    assert all(p.dtype == torch.float32 for p in model.parameters())
+    ref_logits, ref_values = fp32(planes, scalars)
+    for evaluator in (fp16, autocast):
+        logits, values = evaluator(planes, scalars)
+        assert logits.dtype == np.float32
+        assert np.abs(values - ref_values).max() < 0.02
+        assert np.abs(masked_probs(logits, masks) - masked_probs(ref_logits, masks)).max() < 0.02
+    assert uses_fast_path(fp16, planes, scalars)
+    assert not uses_fast_path(autocast, planes, scalars)
+
+
+def test_bench_infer_compare_on_cpu(tmp_path):
+    torch = pytest.importorskip("torch")
+    from az import bench_infer
+    planes, scalars, masks = bench_infer.random_positions(12, seed=1)
+    assert planes.shape == (12, F.NUM_PLANES, *F.PLANE_SHAPE) and planes.dtype == np.uint8
+    assert masks.shape == (12, F.NUM_ACTIONS) and (masks.sum(1) > 1).all()
+    np.savez_compressed(tmp_path / "part_0000.npz", planes=planes, scalars=scalars, masks=masks)
+    loaded = bench_infer.data_positions(tmp_path, 8)
+    assert all(len(x) == 8 for x in loaded) and (loaded[0] == planes[:8]).all()
+    rows = bench_infer.compare(_small_token_net(torch), "cpu", planes, scalars, masks, [4, 8], ["fp32"], repeats=2)
+    assert [(row["precision"], row["batch"]) for row in rows] == [("fp32", 4), ("fp32", 8)]
+    assert rows[0]["value_max"] == 0.0 and rows[0]["argmax_agree"] == 1.0

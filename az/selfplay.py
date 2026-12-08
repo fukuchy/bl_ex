@@ -218,6 +218,7 @@ def generate(checkpoint, games: int, out, config: dict | None = None, jobs: int 
 
     device: 推論に使う装置 (省略時は GPU があれば cuda)
     concurrency: 1プロセスで同時に進める局の数 (0 なら cuda で 32, cpu で 1)
+    推論の精度は環境変数 BL_PRECISION (fp16 / autocast / fp32, 省略時は fp16) で選べる (mcts.NetworkEvaluator)
     """
     config = {**DEFAULT_CONFIG, **(config or {})}
     out = Path(out)

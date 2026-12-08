@@ -63,23 +63,45 @@ except ImportError:
     Node = _PyNode
 
 
-class NetworkEvaluator:
-    """ネットワークで局面をまとめて評価する: (planes, scalars) → (方策のロジット (B, 541), 価値 (B,))"""
+PRECISIONS = ("fp16", "autocast", "fp32")
 
-    def __init__(self, model, device="cpu", half: bool | None = None):
-        """half: 半精度 (float16) で推論するか. 省略時は GPU (cuda) なら半精度にする"""
+
+class NetworkEvaluator:
+    """ネットワークで局面をまとめて評価する: (planes, scalars) → (方策のロジット (B, 541), 価値 (B,))
+
+    precision (推論の精度):
+        fp16: 重みも入力も半精度 (float16) にする. autocast を使わないので, PyTorch の Transformer の
+              推論用の高速な経路 (複数の計算をまとめた GPU の処理) が使われる
+        autocast: 重みは fp32 のまま, autocast で半精度にする (以前の方式. 高速な経路は使われない)
+        fp32: 単精度
+        省略時は, GPU (cuda) なら環境変数 BL_PRECISION (無ければ fp16), それ以外の装置なら fp32
+    fp16 では渡されたネットワークを複製して半精度にする (azp など, 同じネットワークを fp32 で使う側に影響しない)
+    """
+
+    def __init__(self, model, device="cpu", precision: str | None = None):
+        import copy
+        import os
         import torch
         self.torch = torch
-        self.model = model.to(device).eval()
         self.device = torch.device(device)
-        self.half = self.device.type == "cuda" if half is None else half
+        if precision is None:
+            precision = (os.environ.get("BL_PRECISION") or "fp16") if self.device.type == "cuda" else "fp32"
+        if precision not in PRECISIONS:
+            raise ValueError(f"precision must be one of {PRECISIONS}: {precision!r}")
+        self.precision = precision
+        model = model.to(self.device)
+        if precision == "fp16":
+            model = copy.deepcopy(model).half()
+        self.model = model.eval()
+        self.dtype = torch.float16 if precision == "fp16" else torch.float32
 
     def __call__(self, planes: np.ndarray, scalars: np.ndarray) -> tuple:
         torch = self.torch
-        with torch.no_grad(), torch.autocast(self.device.type, dtype=torch.float16, enabled=self.half):
-            p = torch.as_tensor(planes, device=self.device).float()     # uint8 のまま転送してから変換する
-            s = torch.as_tensor(scalars, dtype=torch.float32, device=self.device)
-            logits, value = self.model(p, s)
+        with torch.inference_mode():
+            p = torch.as_tensor(planes, device=self.device).to(self.dtype)     # uint8 のまま転送してから変換する
+            s = torch.as_tensor(scalars, device=self.device).to(self.dtype)
+            with torch.autocast(self.device.type, dtype=torch.float16, enabled=self.precision == "autocast"):
+                logits, value = self.model(p, s)
         return logits.float().cpu().numpy(), value.float().cpu().numpy()
 
 
