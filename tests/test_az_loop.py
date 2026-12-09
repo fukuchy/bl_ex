@@ -27,6 +27,17 @@ def test_adjust_fpu_reduction_is_clamped():
     assert loop.adjust_fpu_reduction(0.38, 0.30, 0.70, 0.05, 0.05, 0.0, 0.4) == 0.4
 
 
+@pytest.mark.parametrize("gen, best, accepted, patience, expected", [
+    (30, 20, False, 10, True),      # 世代 21〜30 の 10 世代続けて負けた → 強制する
+    (29, 20, False, 10, False),     # まだ 9 世代
+    (30, 20, True, 10, False),      # ゲーティングで勝った (通常の更新)
+    (50, 20, False, 0, False),      # 0 なら強制しない
+    (31, 30, False, 1, True),
+])
+def test_force_best(gen, best, accepted, patience, expected):
+    assert loop.force_best(gen, best, accepted, patience) is expected
+
+
 def test_append_csv_merges_new_columns(tmp_path):
     path = tmp_path / "log.csv"
     loop._append_csv(path, {"generation": 1, "best": 0})

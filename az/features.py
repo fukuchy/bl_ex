@@ -57,6 +57,7 @@ SCALAR_PASSED = SCALAR_MY_HAND + 1
 SCALAR_FIRST_PLAYER = SCALAR_PASSED + 1
 NUM_SCALARS = SCALAR_FIRST_PLAYER + 1           # 41
 
+HAND_SIZE = pybl.HAND_SIZE
 _INITIAL_DECK = NUM_CARDS - 2 * pybl.HAND_SIZE
 
 # カードの番号は 色 * 10 + (数字 - 1) なので, planes を (チャンネル, 60) に変形すると番号で直接書き込める

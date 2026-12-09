@@ -2,10 +2,17 @@
 
 各局面について, 入力 (planes, scalars), 合法手のマスク, 探索の訪問回数の分布 π (policy), 探索によるルートの価値 q,
 最終的な勝敗 z (values, その局面の手番のプレイヤーから見た値) を記録する (選択の余地が無い局面は記録しない).
+相手の本当の手札 (opp_hand, カードごとの 0/1) も記録する (補助の出力の学習の正解. 入力には使わない).
 
 探索の多様性のため:
     - ルートの事前確率にディリクレノイズを混ぜる (dirichlet_alpha, dirichlet_epsilon)
     - 最初の temperature_moves 手は, 訪問回数に比例した確率で手を選ぶ (それ以降は訪問回数が最大の手)
+
+Playout cap randomization (KataGo, full_search_prob < 1 のとき):
+    手ごとに, 確率 full_search_prob で num_simulations 回の探索 (ディリクレノイズあり) を行い, その局面を記録する.
+    それ以外の手は fast_simulations 回の探索 (ノイズなし) で手を選ぶだけで, 記録しない.
+    記録する局面の探索の質を保ったまま, 同じ計算量でより多くの局を作る (価値の正解 z の多様性を増やす).
+    手の選び方 (温度) は, どちらの探索でも temperature_moves に従う. full_search_prob が 1 なら従来どおり
 
     python -m az.selfplay --checkpoint checkpoints/pretrain.pt --games 500 --out data/selfplay/gen_0000
     python -m az.selfplay --checkpoint checkpoints/pretrain.pt --games 500 --out data/selfplay/gen_0000 --device cuda --concurrency 32
@@ -42,6 +49,8 @@ DEFAULT_CONFIG = {
     "dirichlet_alpha": 0.3,
     "dirichlet_epsilon": 0.25,
     "temperature_moves": 16,
+    "full_search_prob": 1.0,        # Playout cap randomization: num_simulations 回の探索を行い記録する手の割合 (1 なら全ての手)
+    "fast_simulations": 100,        # Playout cap randomization: 記録しない手の探索の回数
 }
 
 CONFIG_HELP = {
@@ -53,6 +62,8 @@ CONFIG_HELP = {
     "dirichlet_alpha": "ルートに混ぜるディリクレノイズの集中度",
     "dirichlet_epsilon": "ディリクレノイズを混ぜる割合",
     "temperature_moves": "訪問回数に比例した確率で手を選ぶ手数",
+    "full_search_prob": "Playout cap randomization: num_simulations 回で探索して記録する手の割合 (1 なら全ての手. KataGo は 0.25)",
+    "fast_simulations": "Playout cap randomization: 記録しない手の探索の回数 (ディリクレノイズなし)",
 }
 
 
@@ -76,14 +87,22 @@ def load_evaluator(checkpoint: str, device: str = "cpu"):
     return NetworkEvaluator(load_checkpoint(checkpoint, device=device)[0], device)
 
 
+def card_flags(bits) -> np.ndarray:
+    """カードの集合 (ビットの集合) を, カードごとの 0/1 の配列 (60,) にする"""
+    flags = np.zeros(F.NUM_CARDS, dtype=bool)
+    flags[F._cards(bits)] = True
+    return flags
+
+
 def selfplay_game_steps(game_index: int, seed: int, config: dict):
     """自己対戦を1局行うジェネレータ. 探索の評価の要求を yield し (mcts.search_steps と同じ形), 記録した局面を返す"""
     from az import mcts
     rng = random.Random(seed)
     state = pybl.GameState(seed=rng.getrandbits(64))
 
-    planes, scalars, masks, policies, qs, players, agrees = [], [], [], [], [], [], []
+    planes, scalars, masks, policies, qs, players, agrees, opp_hands = [], [], [], [], [], [], [], []
     decisions = 0
+    full_prob = config.get("full_search_prob", 1.0)
     while not state.is_terminal:
         player = state.side_to_move
         obs = state.observe(player)
@@ -91,11 +110,19 @@ def selfplay_game_steps(game_index: int, seed: int, config: dict):
         if len(legal) == 1:
             state.play(legal[0])
             continue
+        temperature = 1.0 if decisions < config["temperature_moves"] else 0.0
+        decisions += 1
+        search = dict(c_puct=config["c_puct"], batch_size=config["batch_size"], fpu=config["fpu"],
+                      fpu_reduction=config.get("fpu_reduction"), rng=rng)
+        if full_prob < 1.0 and rng.random() >= full_prob:
+            # 記録しない手: 少ない回数・ノイズなしで探索して, 手を選ぶだけ
+            result = yield from mcts.search_steps(obs, num_simulations=config["fast_simulations"],
+                                                  dirichlet_alpha=0.0, **search)
+            state.play(result.sample_move(temperature, rng))
+            continue
         result = yield from mcts.search_steps(
-            obs, num_simulations=config["num_simulations"], c_puct=config["c_puct"],
-            batch_size=config["batch_size"], fpu=config["fpu"], fpu_reduction=config.get("fpu_reduction"),
-            dirichlet_alpha=config["dirichlet_alpha"],
-            dirichlet_epsilon=config["dirichlet_epsilon"], rng=rng)
+            obs, num_simulations=config["num_simulations"], dirichlet_alpha=config["dirichlet_alpha"],
+            dirichlet_epsilon=config["dirichlet_epsilon"], **search)
         p, s = F.encode(obs)
         planes.append(p.astype(np.uint8))
         scalars.append(s)
@@ -104,9 +131,8 @@ def selfplay_game_steps(game_index: int, seed: int, config: dict):
         qs.append(result.root_value)
         players.append(int(player))
         agrees.append(result.prior_agrees())
-        temperature = 1.0 if decisions < config["temperature_moves"] else 0.0
+        opp_hands.append(card_flags(state.get_hand(pybl.to_opponent(player))))
         state.play(result.sample_move(temperature, rng))
-        decisions += 1
 
     winner = state.winner
     values = [0.0 if winner == pybl.NULL_PLAYER else (1.0 if winner == p else -1.0) for p in players]
@@ -121,6 +147,7 @@ def selfplay_game_steps(game_index: int, seed: int, config: dict):
         "games": np.full(n, game_index, dtype=np.int32),
         "winner": np.full(n, int(winner), dtype=np.int8),
         "prior_agree": np.array(agrees, dtype=bool),     # 探索で選んだ手がネットワークの最善手と同じか
+        "opp_hand": np.array(opp_hands, dtype=bool).reshape(n, F.NUM_CARDS),    # 相手の本当の手札
     }
 
 
@@ -237,6 +264,9 @@ def generate(checkpoint, games: int, out, config: dict | None = None, jobs: int 
     log(f"自己対戦 {games} 局 ({jobs} プロセス × 同時 {concurrency} 局, 推論 {device}, "
         f"{config['num_simulations']} シミュレーション/手, c_puct {config['c_puct']}, "
         f"fpu_reduction {config['fpu_reduction']}) → {out}")
+    if config["full_search_prob"] < 1.0:
+        log(f"  Playout cap randomization: {config['full_search_prob'] * 100:g}% の手を {config['num_simulations']} 回で"
+            f"探索して記録し, 残りは {config['fast_simulations']} 回 (ノイズなし) で指すだけにする")
     if F._fast is None:
         log("  (Cython 版が無いので Python 版で探索する. python setup.py build_ext --inplace でビルドすると速くなる)")
 

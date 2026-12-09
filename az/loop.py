@@ -7,6 +7,8 @@
         同じプロセスで学習すると PyTorch が確保したメモリが残り, 次の自己対戦で GPU のメモリが足りなくなる)
     3. ゲーティング: 新しいネットワークと best を gate_games 試合対戦させ, 勝率が gate_threshold 以上なら best を更新する
        (gate_threshold が 0 なら対戦せずに常に更新する)
+       best_patience 世代続けて best が更新されなければ, ゲーティングの結果によらず新しいネットワークを best にする
+       (best が古いまま止まり, 自己対戦のデータが変わらなくなるのを防ぐ. 0 なら強制しない)
     4. 既存のエージェントとの比較: eval_every 世代ごとに, best を eval_agents と対戦させる
     5. (--fpu-auto のとき) fpu_reduction の調節: 自己対戦で「探索で選んだ手がネットワークの最善手と同じだった割合」
        (prior_agree) を測り, fpu_target ± fpu_band より大きければ fpu_reduction を fpu_step 下げ (探索を広げる),
@@ -59,13 +61,18 @@ def _train(task: dict) -> dict:
     """1世代分の学習 (別のプロセスで呼ばれる). 学習したネットワークを task["out"] に保存し, 損失を返す"""
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
-    from az.model import load_checkpoint
+    from az.model import load_checkpoint, with_hand_head
     from az.train import fit, load_dataset
     run = Path(task["run"])
     model, _ = load_checkpoint(task["init"], device="cpu")
+    hand_weight = task.get("hand_weight", 0.0)
+    if hand_weight > 0 and not model.config.get("hand_head"):
+        _log(run, "相手の手札の補助の出力をネットワークに加える (0 で初期化. 方策と価値の出力は変わらない)")
+        model = with_hand_head(model)
     result = fit(model, load_dataset(task["data"]), out=task["out"], epochs=task["epochs"],
                  batch_size=task["batch_size"], lr=task["lr"], weight_decay=task["weight_decay"],
-                 value_weight=task["value_weight"], q_weight=task["q_weight"], device=task["device"],
+                 value_weight=task["value_weight"], q_weight=task["q_weight"], hand_weight=hand_weight,
+                 device=task["device"],
                  amp=task.get("amp", False), seed=task["generation"], keep_best=False, log=lambda text: _log(run, text), kind="selfplay",
                  generation=task["generation"], data=task["data"])
     return {"train_loss": float(result["train_loss"]), "val": result["val"]}
@@ -123,6 +130,15 @@ def adjust_fpu_reduction(current: float, agree: float, target: float, band: floa
     return round(min(max(current, low), high), 6)
 
 
+def force_best(gen: int, best: int, accepted: bool, patience: int) -> bool:
+    """ゲーティングで負けても, 新しいネットワーク (世代 gen) を強制的に best にするか.
+
+    best (世代 best) のあとの patience 世代 (best+1〜best+patience) が全てゲーティングで負けたとき, 最後の世代を best にする.
+    patience が 0 以下なら強制しない
+    """
+    return not accepted and patience > 0 and gen - best >= patience
+
+
 def main():
     parser = argparse.ArgumentParser(description="AlphaZero 型の強化学習のループ")
     parser.add_argument("--run", required=True, help="実行の保存先のディレクトリ (例: runs/az1). 既にあれば続きから再開する")
@@ -136,8 +152,13 @@ def main():
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--value-weight", type=float, default=1.0)
     parser.add_argument("--q-weight", type=float, default=0.0, help="価値の正解に混ぜる探索の価値 q の割合")
+    parser.add_argument("--hand-weight", type=float, default=0.0,
+                        help="相手の手札を予測する補助の出力の損失の重み (正なら補助の出力を加えて学習する. "
+                             "探索では使わず, 表現の学習を助ける)")
     parser.add_argument("--gate-games", type=int, default=200, help="ゲーティングの対戦数")
     parser.add_argument("--gate-threshold", type=float, default=0.55, help="best を更新する勝率 (0 なら常に更新)")
+    parser.add_argument("--best-patience", type=int, default=10,
+                        help="この世代数だけ続けて best が更新されなければ, 最新の世代を強制的に best にする (0 なら強制しない)")
     parser.add_argument("--eval-agents", nargs="*", default=["abdeck"], help="定期的に対戦させる既存のエージェント")
     parser.add_argument("--eval-every", type=int, default=5, help="既存のエージェントと対戦させる間隔 (世代数)")
     parser.add_argument("--eval-games", type=int, default=200)
@@ -232,12 +253,14 @@ def main():
             "run": str(run), "init": str(checkpoint(gen - 1)), "out": str(checkpoint(gen)),
             "data": [str(d) for d in window], "generation": gen, "epochs": args.epochs,
             "batch_size": args.train_batch_size, "lr": args.lr, "weight_decay": args.weight_decay,
-            "value_weight": args.value_weight, "q_weight": args.q_weight, "device": args.device,
-            "amp": args.amp})
+            "value_weight": args.value_weight, "q_weight": args.q_weight, "hand_weight": args.hand_weight,
+            "device": args.device, "amp": args.amp})
         val = fit_result["val"] or {}
         row.update(train_seconds=round(time.perf_counter() - start), train_loss=round(fit_result["train_loss"], 4),
                    val_value_loss=round(val.get("value", float("nan")), 4),
                    val_policy_loss=round(val.get("policy", float("nan")), 4))
+        if "hand" in val:
+            row.update(val_hand_loss=round(val["hand"], 4), val_hand_uniform=round(val["hand_uniform"], 4))
 
         # 3. ゲーティング
         if args.gate_threshold > 0:
@@ -248,6 +271,12 @@ def main():
             _log(run, f"ゲーティング 世代 {gen} 対 世代 {best}: {format_result(result)} → "
                       f"{'best を更新' if accepted else 'best はそのまま'}")
             row.update(gate_rate=round(result["rate"], 4))
+            forced = force_best(gen, best, accepted, args.best_patience)
+            if forced:
+                accepted = True
+                _log(run, f"best (世代 {best}) が {gen - best} 世代続けて更新されなかったので, "
+                          f"世代 {gen} を強制的に best にする")
+            row.update(best_forced=int(forced))
         else:
             accepted = True
             row.update(gate_rate="")
