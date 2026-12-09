@@ -11,9 +11,9 @@
     python3 match.py 100 ab dp -j 4               # 4試合ずつ並列に対戦させる (-j 0 で CPU のコア数)
     python3 match.py 100 ab dp --interval 10      # 10試合ごとに途中経過 (通算成績) を表示する
     python3 match.py 100 ab dp -j 8 --affinity 5555   # 論理プロセッサ 0,2,4,...,14 だけで実行する
-    python3 match.py 4000 az@device=cuda azp@device=cuda -j 8 --batch 32   # 1プロセスで32試合ずつ同時に進める
+    python3 match.py 4000 az@device=cuda azp@device=cuda -j 8 --batch 64   # 1プロセスで64試合ずつ同時に進める
 
-複数の試合をまとめて評価する (--batch N):
+複数の試合をまとめて評価する (--batch N. 省略時は, ネットワークを使うエージェントがいれば 32, いなければ 1):
     ネットワークを使うエージェント (az, azp, azb, azo) は, 1プロセスで N 試合を同時に進め, 各試合の評価の要求を
     まとめて1回でネットワークに渡す (GPU を効率よく使えるので速くなる). 他のエージェントはその場で手を選ぶ.
     エージェントのモジュールに 関数名_steps というジェネレータ版 (agent_az.az_move_steps など) があれば使われる.
@@ -381,6 +381,15 @@ def run_game_chunk(chunk: tuple) -> list:
     return sorted(run_games_batched(tasks, concurrency), key=lambda result: result.index)
 
 
+DEFAULT_BATCH = 32      # --batch を省略したときの, ネットワークを使うエージェントがいる場合の同時に進める試合数
+
+
+def default_batch(*agents: Agent) -> int:
+    """--batch を省略したときの同時に進める試合数: ジェネレータ版を持つ (ネットワークを使う) エージェントがいれば
+    DEFAULT_BATCH, いなければ 1 (1試合ずつ行う. 1試合ごとに途中経過を表示できる)"""
+    return DEFAULT_BATCH if any(agent.steps_func is not None for agent in agents) else 1
+
+
 def make_chunks(tasks: list, jobs: int, batch: int) -> list:
     """--batch の試合を, 各プロセスに渡す塊 (tasks, 同時に進める試合数) に分ける.
     1つの塊は batch の 4 倍まで (終わった試合の代わりに次の試合を始めて, 同時に進める試合数を保つため).
@@ -466,9 +475,10 @@ def main():
     parser.add_argument("--affinity", default=os.environ.get("BL_AFFINITY"),
                         help="使う論理プロセッサを16進数のマスクで指定する (例: 5555). "
                              "省略時は環境変数 BL_AFFINITY の値. none で指定しない")
-    parser.add_argument("--batch", type=int, default=1,
+    parser.add_argument("--batch", type=int, default=0,
                         help="1プロセスで同時に進める試合数. 2以上なら, ネットワークを使うエージェントの評価を "
-                             "試合をまたいでまとめる (既定は1. GPU では 32 程度がよい)")
+                             f"試合をまたいでまとめる. 0 (既定) なら, ネットワークを使うエージェントがいれば "
+                             f"{DEFAULT_BATCH}, いなければ 1")
     args = parser.parse_args()
 
     if args.games <= 0:
@@ -477,8 +487,8 @@ def main():
         parser.error("並列化数は0以上を指定してください")
     if args.interval <= 0:
         parser.error("途中経過を表示する間隔は1以上を指定してください")
-    if args.batch <= 0:
-        parser.error("同時に進める試合数は1以上を指定してください")
+    if args.batch < 0:
+        parser.error("同時に進める試合数は0以上を指定してください")
     # 並列実行のプロセスを作る前に設定する (子プロセスに引き継がれる)
     cpus = apply_cpu_affinity(args.affinity)
     if cpus is not None:
@@ -491,6 +501,7 @@ def main():
     agent1, agent2 = load_agent(args.agent1), load_agent(args.agent2)
     if agent1.name == agent2.name:
         agent1.name, agent2.name = f"{agent1.name}(1)", f"{agent2.name}(2)"
+    batch = args.batch or default_batch(agent1, agent2)
 
     # 各試合の乱数のシードを先に決めておくことで, 並列化数によらず同じシードなら同じ結果になる
     master = random.Random(args.seed)
@@ -501,8 +512,8 @@ def main():
         agent1_first = args.first == "1" or (args.first == "alt" and game % 2 == 0)
         tasks.append(GameTask(game, args.agent1, args.agent2, agent1_first, state_seed, first_seed, second_seed))
 
-    if args.batch > 1:
-        print(f"{jobs} プロセス × 同時 {args.batch} 試合で対戦させます (評価を試合をまたいでまとめる)", flush=True)
+    if batch > 1:
+        print(f"{jobs} プロセス × 同時 {batch} 試合で対戦させます (評価を試合をまたいでまとめる)", flush=True)
     elif jobs > 1:
         print(f"{jobs} 試合ずつ並列に対戦させます", flush=True)
     total_moves = forced = 0
@@ -511,8 +522,8 @@ def main():
     executor = ProcessPoolExecutor(max_workers=jobs) if jobs > 1 else None
     try:
         # 試合の番号順に結果を受け取る (並列実行でも表示の順番は変わらない)
-        if args.batch > 1:
-            chunks = make_chunks(tasks, jobs, args.batch)
+        if batch > 1:
+            chunks = make_chunks(tasks, jobs, batch)
             batches = executor.map(run_game_chunk, chunks) if executor else map(run_game_chunk, chunks)
             results = (result for batch in batches for result in batch)
         else:

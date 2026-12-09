@@ -64,7 +64,7 @@ def test_load_agent_finds_steps_function():
     assert match.load_agent("random").steps_func is None
 
 
-def run_main(argv: list) -> list:
+def main_output(argv: list) -> list:
     out = io.StringIO()
     saved = sys.argv
     sys.argv = ["match.py", *argv]
@@ -73,7 +73,11 @@ def run_main(argv: list) -> list:
             match.main()
     finally:
         sys.argv = saved
-    lines = out.getvalue().splitlines()
+    return out.getvalue().splitlines()
+
+
+def run_main(argv: list) -> list:
+    lines = main_output(argv)
     begin = next(i for i, line in enumerate(lines) if line.startswith("=== 結果"))
     end = next(i for i, line in enumerate(lines) if line.startswith("1手あたり"))
     return lines[begin + 1:end]         # 成績の部分 (時間を除く)
@@ -81,7 +85,17 @@ def run_main(argv: list) -> list:
 
 def test_main_with_batch_gives_same_results():
     args = ["6", FAKE, "random", "--seed", "3", "--quiet", "--affinity", "none"]
-    assert run_main(args + ["--batch", "4"]) == run_main(args)
+    assert run_main(args + ["--batch", "4"]) == run_main(args + ["--batch", "1"]) == run_main(args)
+
+
+def test_default_batch():
+    assert match.default_batch(match.load_agent("az"), match.load_agent("abdeck")) == match.DEFAULT_BATCH
+    assert match.default_batch(match.load_agent("random"), match.load_agent(FAKE)) == match.DEFAULT_BATCH
+    assert match.default_batch(match.load_agent("random"), match.load_agent("abdeck")) == 1
+    base = ["2", "--seed", "1", "--quiet", "--affinity", "none"]
+    assert any(f"同時 {match.DEFAULT_BATCH} 試合" in line for line in main_output([*base[:1], FAKE, "random", *base[1:]]))
+    assert not any("同時" in line for line in main_output([*base[:1], "random", "random", *base[1:]]))
+    assert not any("同時" in line for line in main_output([*base[:1], FAKE, "random", *base[1:], "--batch", "1"]))
 
 
 def test_evaluate_with_batch():
