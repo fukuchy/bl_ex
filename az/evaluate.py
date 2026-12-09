@@ -25,8 +25,13 @@ def _wilson(score: float, n: int, z: float = 1.96) -> tuple:
     return center - half, center + half
 
 
-def evaluate(agent1: str, agent2: str, games: int, jobs: int = 0, seed=None, affinity: str | None = None) -> dict:
-    """agent1 と agent2 を games 試合 (先後交互) 対戦させ, agent1 から見た成績を返す"""
+def evaluate(agent1: str, agent2: str, games: int, jobs: int = 0, seed=None, affinity: str | None = None,
+             batch: int = 32) -> dict:
+    """agent1 と agent2 を games 試合 (先後交互) 対戦させ, agent1 から見た成績を返す.
+
+    batch: 1プロセスで同時に進める試合数. 2以上なら, ネットワークを使うエージェントの評価を試合をまたいでまとめる
+           (match.py --batch と同じ). 1 なら1試合ずつ行う
+    """
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
     import match
@@ -43,7 +48,12 @@ def evaluate(agent1: str, agent2: str, games: int, jobs: int = 0, seed=None, aff
     wins = losses = draws = 0
     executor = ProcessPoolExecutor(max_workers=jobs) if jobs > 1 else None
     try:
-        results = executor.map(match.run_game, tasks, chunksize=1) if executor else map(match.run_game, tasks)
+        if batch > 1:
+            chunks = match.make_chunks(tasks, jobs, batch)
+            batches = executor.map(match.run_game_chunk, chunks) if executor else map(match.run_game_chunk, chunks)
+            results = (result for chunk in batches for result in chunk)
+        else:
+            results = executor.map(match.run_game, tasks, chunksize=1) if executor else map(match.run_game, tasks)
         for result in results:
             if result.winner == 1:
                 wins += 1
@@ -74,8 +84,9 @@ def main():
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("-j", "--jobs", type=int, default=0)
     parser.add_argument("--affinity", default=os.environ.get("BL_AFFINITY"))
+    parser.add_argument("--batch", type=int, default=32, help="1プロセスで同時に進める試合数 (1 なら1試合ずつ)")
     args = parser.parse_args()
-    result = evaluate(args.agent1, args.agent2, args.games, args.jobs, args.seed, args.affinity)
+    result = evaluate(args.agent1, args.agent2, args.games, args.jobs, args.seed, args.affinity, args.batch)
     print(f"{args.agent1} 対 {args.agent2}: {format_result(result)}")
 
 

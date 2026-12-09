@@ -11,6 +11,14 @@
     python3 match.py 100 ab dp -j 4               # 4試合ずつ並列に対戦させる (-j 0 で CPU のコア数)
     python3 match.py 100 ab dp --interval 10      # 10試合ごとに途中経過 (通算成績) を表示する
     python3 match.py 100 ab dp -j 8 --affinity 5555   # 論理プロセッサ 0,2,4,...,14 だけで実行する
+    python3 match.py 4000 az@device=cuda azp@device=cuda -j 8 --batch 32   # 1プロセスで32試合ずつ同時に進める
+
+複数の試合をまとめて評価する (--batch N):
+    ネットワークを使うエージェント (az, azp, azb, azo) は, 1プロセスで N 試合を同時に進め, 各試合の評価の要求を
+    まとめて1回でネットワークに渡す (GPU を効率よく使えるので速くなる). 他のエージェントはその場で手を選ぶ.
+    エージェントのモジュールに 関数名_steps というジェネレータ版 (agent_az.az_move_steps など) があれば使われる.
+    同じシードなら --batch の有無で対局は変わらない (評価の数値が, まとめ方によって変わらない限り).
+    1手あたりの思考時間は, 自分の計算の時間と, まとめた評価の時間を局面数で割り振ったものの合計になる.
 
 CPU アフィニティ (使う論理プロセッサの指定):
     環境変数 BL_AFFINITY に16進数のマスクを設定しておくと, 毎回自動で適用される (--affinity で上書き,
@@ -50,6 +58,7 @@ import ctypes
 import importlib
 import os
 import inspect
+import math
 import random
 import sys
 import time
@@ -86,6 +95,7 @@ class Agent:
     accepts_rng: bool
     accepts_state: bool = False                                     # 本物の局面を受け取るか (答えを見たエージェント用)
     kwargs: dict = field(default_factory=dict)                      # 着手のたびに関数へ渡す引数
+    steps_func: object = None                                       # ジェネレータ版 (関数名_steps. 無ければ None)
     wins: int = 0
     losses: int = 0
     draws: int = 0
@@ -106,6 +116,18 @@ class Agent:
         self.think_time += time.perf_counter() - start
         self.move_count += 1
         return move
+
+    def choose_steps(self, obs: pybl.Observation, rng: random.Random, state: pybl.GameState | None = None):
+        """choose と同じ手を選ぶジェネレータ. ジェネレータ版があれば, その評価の要求 (評価器, (planes, scalars)) を
+        yield する. 無ければ関数をその場で呼ぶ. 戻り値が着手 (思考時間と着手数はここでは数えない)"""
+        extra = {}
+        if self.accepts_rng:
+            extra["rng"] = rng
+        if self.accepts_state:
+            extra["state"] = state.copy() if state is not None else None
+        if self.steps_func is None:
+            return self.func(obs, **extra, **self.kwargs)
+        return (yield from self.steps_func(obs, **extra, **self.kwargs))
 
     def record(self, outcome: int, is_first: bool):
         """outcome: 0 = 勝ち, 1 = 負け, 2 = 引き分け"""
@@ -163,8 +185,9 @@ def load_agent(spec: str) -> Agent:
         accepted = [name for name in parameters if name not in reserved]
         raise SystemExit(f"{func_name} は引数 {', '.join(unknown)} を受け取りません "
                          f"(指定できる引数: {', '.join(accepted) or 'なし'})")
+    steps_func = getattr(module, f"{func_name}_steps", None)
     return Agent(name=spec, func=func, accepts_rng="rng" in parameters, accepts_state="state" in parameters,
-                 kwargs=kwargs)
+                 kwargs=kwargs, steps_func=steps_func if callable(steps_func) else None)
 
 
 def play_game(agents: dict, state: pybl.GameState, rngs: dict) -> None:
@@ -233,6 +256,137 @@ def run_game(task: GameTask) -> GameResult:
         think_time=tuple(a.think_time - t for a, (t, _) in zip((agent1, agent2), before)),
         agent_moves=tuple(a.move_count - m for a, (_, m) in zip((agent1, agent2), before)),
     )
+
+
+def _timed(steps, slot: int, times: list):
+    """steps (Agent.choose_steps) を進めた時間 (yield で止まっている間を除く) を times[slot] に足しながら,
+    評価の要求に slot を付けて (slot, 評価器, (planes, scalars)) として yield し直す. 戻り値は steps の戻り値"""
+    start = time.perf_counter()
+    try:
+        evaluator, request = next(steps)
+        while True:
+            times[slot] += time.perf_counter() - start
+            reply = yield slot, evaluator, request
+            start = time.perf_counter()
+            evaluator, request = steps.send(reply)
+    except StopIteration as stop:
+        times[slot] += time.perf_counter() - start
+        return stop.value
+
+
+def game_steps(task: GameTask):
+    """run_game と同じ試合を, ネットワークの評価を外に任せるジェネレータとして行う.
+    評価の要求を (0 = エージェント1 / 1 = エージェント2, 評価器, (planes, scalars)) として yield し,
+    (方策のロジット, 価値) を send で受け取る. 戻り値は GameResult (思考時間は自分の計算の時間だけ)"""
+    agent1, agent2 = _agent_for(1, task.agent1_spec), _agent_for(2, task.agent2_spec)
+    state = pybl.GameState(seed=task.state_seed)
+    first, second = state.first_player, pybl.to_opponent(state.first_player)
+    agents = {first: agent1, second: agent2} if task.agent1_first else {first: agent2, second: agent1}
+    rngs = {first: random.Random(task.first_seed), second: random.Random(task.second_seed)}
+    times, moves = [0.0, 0.0], [0, 0]
+    while not state.is_terminal:
+        player = state.side_to_move
+        agent = agents[player]
+        slot = 0 if agent is agent1 else 1
+        move = yield from _timed(agent.choose_steps(state.observe(player), rngs[player], state), slot, times)
+        moves[slot] += 1
+        if not state.is_legal(move):
+            raise RuntimeError(f"{agent.name} が非合法手を返しました: {move!r} ({pybl.move_to_str(move)})\n{state}")
+        state.play(move)
+
+    if state.winner == pybl.NULL_PLAYER:
+        winner = 0
+    else:
+        winner = 1 if agents[state.winner] is agent1 else 2
+    return GameResult(index=task.index, agent1_first=task.agent1_first, winner=winner, move_count=state.move_count,
+                      forced=bool(state.is_forced_termination), think_time=tuple(times), agent_moves=tuple(moves))
+
+
+class _RunningGame:
+    __slots__ = ("steps", "slot", "evaluator", "request", "reply", "eval_time")
+
+    def __init__(self, task: GameTask):
+        self.steps = game_steps(task)
+        self.eval_time = [0.0, 0.0]     # まとめた評価の時間のうち, この試合の局面数の分
+        self.reply = None
+
+    def advance(self):
+        """次の評価の要求まで進める. 試合が終われば GameResult (評価の時間を思考時間に足したもの), 続くなら None を返す"""
+        try:
+            if self.reply is None:
+                self.slot, self.evaluator, self.request = next(self.steps)
+            else:
+                self.slot, self.evaluator, self.request = self.steps.send(self.reply)
+        except StopIteration as stop:
+            result = stop.value
+            result.think_time = tuple(t + e for t, e in zip(result.think_time, self.eval_time))
+            return result
+        return None
+
+
+def run_games_batched(tasks, concurrency: int):
+    """tasks (GameTask) の試合を最大 concurrency 試合ずつ同時に進め, 終わった試合の GameResult を順に yield する.
+
+    同時に進めている試合の評価の要求を評価器ごとにまとめ, 評価器を1回だけ呼ぶ. まとめた評価の時間は,
+    要求した局面数に比例して各試合の要求したエージェントの思考時間に割り振る
+    """
+    import numpy as np
+    tasks = iter(tasks)
+    active = []
+    exhausted = False
+    while True:
+        while not exhausted and len(active) < concurrency:
+            task = next(tasks, None)
+            if task is None:
+                exhausted = True
+                break
+            game = _RunningGame(task)
+            result = game.advance()
+            if result is None:
+                active.append(game)
+            else:                       # 評価が1度も要らない試合 (ネットワークを使わないエージェント同士など)
+                yield result
+        if not active:
+            return
+
+        groups = {}
+        for game in active:
+            groups.setdefault(id(game.evaluator), (game.evaluator, []))[1].append(game)
+        for evaluator, games in groups.values():
+            sizes = [len(game.request[0]) for game in games]
+            start = time.perf_counter()
+            logits, values = evaluator(np.concatenate([game.request[0] for game in games]),
+                                       np.concatenate([game.request[1] for game in games]))
+            per_position = (time.perf_counter() - start) / sum(sizes)
+            offset = 0
+            for game, size in zip(games, sizes):
+                game.reply = (logits[offset:offset + size], values[offset:offset + size])
+                game.eval_time[game.slot] += per_position * size
+                offset += size
+
+        still = []
+        for game in active:
+            result = game.advance()
+            if result is None:
+                still.append(game)
+            else:
+                yield result
+        active = still
+
+
+def run_game_chunk(chunk: tuple) -> list:
+    """chunk = (tasks, concurrency) の試合を run_games_batched で行い, 試合の番号順の GameResult のリストを返す
+    (並列実行では別のプロセスで呼ばれる)"""
+    tasks, concurrency = chunk
+    return sorted(run_games_batched(tasks, concurrency), key=lambda result: result.index)
+
+
+def make_chunks(tasks: list, jobs: int, batch: int) -> list:
+    """--batch の試合を, 各プロセスに渡す塊 (tasks, 同時に進める試合数) に分ける.
+    1つの塊は batch の 4 倍まで (終わった試合の代わりに次の試合を始めて, 同時に進める試合数を保つため).
+    試合数が少なければ, 全てのプロセスに行き渡るように小さくする"""
+    size = max(1, min(batch * 4, math.ceil(len(tasks) / max(jobs, 1))))
+    return [(tasks[i:i + size], min(batch, size)) for i in range(0, len(tasks), size)]
 
 
 def apply_cpu_affinity(spec: str | None) -> list | None:
@@ -312,6 +466,9 @@ def main():
     parser.add_argument("--affinity", default=os.environ.get("BL_AFFINITY"),
                         help="使う論理プロセッサを16進数のマスクで指定する (例: 5555). "
                              "省略時は環境変数 BL_AFFINITY の値. none で指定しない")
+    parser.add_argument("--batch", type=int, default=1,
+                        help="1プロセスで同時に進める試合数. 2以上なら, ネットワークを使うエージェントの評価を "
+                             "試合をまたいでまとめる (既定は1. GPU では 32 程度がよい)")
     args = parser.parse_args()
 
     if args.games <= 0:
@@ -320,6 +477,8 @@ def main():
         parser.error("並列化数は0以上を指定してください")
     if args.interval <= 0:
         parser.error("途中経過を表示する間隔は1以上を指定してください")
+    if args.batch <= 0:
+        parser.error("同時に進める試合数は1以上を指定してください")
     # 並列実行のプロセスを作る前に設定する (子プロセスに引き継がれる)
     cpus = apply_cpu_affinity(args.affinity)
     if cpus is not None:
@@ -342,7 +501,9 @@ def main():
         agent1_first = args.first == "1" or (args.first == "alt" and game % 2 == 0)
         tasks.append(GameTask(game, args.agent1, args.agent2, agent1_first, state_seed, first_seed, second_seed))
 
-    if jobs > 1:
+    if args.batch > 1:
+        print(f"{jobs} プロセス × 同時 {args.batch} 試合で対戦させます (評価を試合をまたいでまとめる)", flush=True)
+    elif jobs > 1:
         print(f"{jobs} 試合ずつ並列に対戦させます", flush=True)
     total_moves = forced = 0
     start = time.perf_counter()
@@ -350,7 +511,12 @@ def main():
     executor = ProcessPoolExecutor(max_workers=jobs) if jobs > 1 else None
     try:
         # 試合の番号順に結果を受け取る (並列実行でも表示の順番は変わらない)
-        results = executor.map(run_game, tasks) if executor else map(run_game, tasks)
+        if args.batch > 1:
+            chunks = make_chunks(tasks, jobs, args.batch)
+            batches = executor.map(run_game_chunk, chunks) if executor else map(run_game_chunk, chunks)
+            results = (result for batch in batches for result in batch)
+        else:
+            results = executor.map(run_game, tasks) if executor else map(run_game, tasks)
         for result in results:
             total_moves += result.move_count
             forced += result.forced

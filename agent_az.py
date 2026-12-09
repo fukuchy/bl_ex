@@ -8,6 +8,9 @@ az_belief_move (azb): az_move と同じ探索で, 見えないカードを一様
     手札の予測ネットワーク (az/hand_predict.py) の確率で相手の手札を選んで配り直す
 az_oracle_move (azo): 診断用. az_move と同じ探索で, 決定化の代わりに本当の相手の手札 (reveal=all なら山札の順番も) を使う
 
+各関数には, ネットワークの評価を外に任せるジェネレータ版 (az_move_steps など) もある. match.py --batch で
+複数の試合の評価をまとめて GPU で行うのに使う (match.run_games_batched)
+
 実行時の指定 (match.py / play_vs_agent.py):
     python3 match.py 400 az abdeck -j 8
     python3 match.py 400 az@checkpoint=checkpoints/pretrain.pt,num_simulations=400,c_puct=2.0 abdeck -j 8
@@ -67,17 +70,28 @@ def _load(checkpoint: str, device: str = "cpu"):
     return _models[key]
 
 
-def az_policy_move(obs: pybl.Observation, checkpoint: str = CHECKPOINT, temperature: float = 0.0,
-                   device: str = "cpu", rng: random.Random | None = None):
-    """obs (手番のプレイヤーから見える情報) をもとに, ネットワークの方策だけで着手を選んで返す.
+def run_agent_steps(steps):
+    """*_steps のジェネレータを, 要求に付いた評価器で評価しながら最後まで進め, その戻り値 (着手) を返す"""
+    try:
+        evaluator, request = next(steps)
+        while True:
+            evaluator, request = steps.send(evaluator(*request))
+    except StopIteration as stop:
+        return stop.value
 
-    checkpoint: 学習したネットワークのファイル
-    temperature: 0 なら方策の確率が最大の手, 正なら確率^(1/temperature) に比例した確率で手を選ぶ
-    device: 推論に使う装置 (cpu / cuda / auto. auto なら GPU があれば cuda)
-    rng: random.Random を渡すと, temperature > 0 のときの手の選択にその乱数を使う
 
-    置ける場所が無い場合は pybl.PASS_MOVE を返す. 終局している場合は ValueError を送出する.
-    """
+def _tagged(steps, evaluator):
+    """評価の要求 (planes, scalars) を出すジェネレータ (az.mcts.search_steps など) の要求に, 使う評価器を付けて
+    (evaluator, (planes, scalars)) として yield し直す. 戻り値は steps の戻り値"""
+    try:
+        request = next(steps)
+        while True:
+            request = steps.send((yield evaluator, request))
+    except StopIteration as stop:
+        return stop.value
+
+
+def _legal_moves(obs: pybl.Observation) -> list:
     if not isinstance(obs, pybl.Observation):
         raise TypeError("obs must be a pybl.Observation (use GameState.observe())")
     moves = obs.get_legal_moves()
@@ -85,15 +99,50 @@ def az_policy_move(obs: pybl.Observation, checkpoint: str = CHECKPOINT, temperat
         if obs.is_terminal:
             raise ValueError("the game is already over")
         raise ValueError("it is not the observing player's turn")
+    return moves
+
+
+def _search_kwargs(num_simulations, c_puct, batch_size, fpu, fpu_reduction, rng) -> dict:
+    return dict(num_simulations=int(num_simulations), c_puct=float(c_puct), batch_size=int(batch_size),
+                fpu=float(fpu), fpu_reduction=None if fpu_reduction is None else float(fpu_reduction), rng=rng)
+
+
+def _chosen_move(result, temperature, rng):
+    if len(result.moves) == 1:
+        return pybl.Move(result.moves[0])
+    return pybl.Move(result.sample_move(float(temperature), rng))
+
+
+def az_policy_move(obs: pybl.Observation, checkpoint: str = CHECKPOINT, temperature: float = 0.0,
+                   device: str = "cpu", rng: random.Random | None = None):
+    """obs (手番のプレイヤーから見える情報) をもとに, ネットワークの方策だけで着手を選んで返す.
+
+    checkpoint: 学習したネットワークのファイル
+    temperature: 0 なら方策の確率が最大の手, 正なら確率^(1/temperature) に比例した確率で手を選ぶ
+    device: 推論に使う装置 (cpu / cuda / auto. auto なら GPU があれば cuda. cuda では半精度で推論する)
+    rng: random.Random を渡すと, temperature > 0 のときの手の選択にその乱数を使う
+
+    置ける場所が無い場合は pybl.PASS_MOVE を返す. 終局している場合は ValueError を送出する.
+    """
+    return run_agent_steps(az_policy_move_steps(obs, checkpoint, temperature, device, rng))
+
+
+def az_policy_move_steps(obs: pybl.Observation, checkpoint: str = CHECKPOINT, temperature: float = 0.0,
+                         device: str = "cpu", rng: random.Random | None = None):
+    """az_policy_move と同じ手を, ネットワークの評価を外に任せるジェネレータとして選ぶ.
+
+    評価の要求を (評価器, (planes, scalars)) として yield し, (方策のロジット, 価値) を send で受け取る.
+    戻り値が着手. match.py --batch で複数の試合の評価をまとめるのに使う (az_move_steps なども同じ形式)
+    """
+    moves = _legal_moves(obs)
     if len(moves) == 1:
         return moves[0]
-
-    from az.model import predict
-    device = _device(device)
-    model = _load(checkpoint, device)
+    evaluator = _evaluator(checkpoint, _device(device))
     planes, scalars = F.encode(obs)
-    probs, _ = predict(model, planes[None], scalars[None], F.legal_mask(obs)[None], device=device)
-    probs = probs[0][moves]
+    logits, _ = yield evaluator, (planes[None], scalars[None])
+    x = logits[0][moves].astype(np.float64)
+    probs = np.exp(x - x.max())
+    probs /= probs.sum()
     if temperature <= 0:
         return moves[int(np.argmax(probs))]
     weights = probs ** (1.0 / temperature)
@@ -124,30 +173,30 @@ def az_move(obs: pybl.Observation, checkpoint: str = CHECKPOINT, num_simulations
 
     置ける場所が無い場合は pybl.PASS_MOVE を返す. 終局している場合は ValueError を送出する.
     """
-    if not isinstance(obs, pybl.Observation):
-        raise TypeError("obs must be a pybl.Observation (use GameState.observe())")
-    moves = obs.get_legal_moves()
-    if len(moves) == 0:
-        if obs.is_terminal:
-            raise ValueError("the game is already over")
-        raise ValueError("it is not the observing player's turn")
+    return run_agent_steps(az_move_steps(obs, checkpoint, num_simulations, c_puct, batch_size, fpu, fpu_reduction,
+                                         temperature, device, opponent, num_worlds, world, rng))
+
+
+def az_move_steps(obs: pybl.Observation, checkpoint: str = CHECKPOINT, num_simulations: int = NUM_SIMULATIONS,
+                  c_puct: float = C_PUCT, batch_size: int = BATCH_SIZE, fpu: float = 0.0,
+                  fpu_reduction: float | None = None, temperature: float = 0.0, device: str = "cpu",
+                  opponent: str = "tree", num_worlds: int = 0, world: str = "hand",
+                  rng: random.Random | None = None):
+    """az_move と同じ手を, ネットワークの評価を外に任せるジェネレータとして選ぶ (形式は az_policy_move_steps と同じ)"""
+    moves = _legal_moves(obs)
     if len(moves) == 1:
         return moves[0]
-
-    from az.mcts import pimc_search, search
+    from az.mcts import pimc_search_steps, search_steps
     rng = rng or _default_rng
-    device = _device(device)
-    evaluator = _evaluator(checkpoint, device)
-    kwargs = dict(num_simulations=int(num_simulations), c_puct=float(c_puct), batch_size=int(batch_size),
-                  fpu=float(fpu), fpu_reduction=None if fpu_reduction is None else float(fpu_reduction),
-                  opponent=str(opponent), rng=rng)
+    evaluator = _evaluator(checkpoint, _device(device))
+    kwargs = _search_kwargs(num_simulations, c_puct, batch_size, fpu, fpu_reduction, rng)
+    kwargs["opponent"] = str(opponent)
     if int(num_worlds) > 0:
-        result = pimc_search(obs, evaluator, num_worlds=int(num_worlds), world=str(world), **kwargs)
+        steps = pimc_search_steps(obs, num_worlds=int(num_worlds), world=str(world), **kwargs)
     else:
-        result = search(obs, evaluator, **kwargs)
-    if len(result.moves) == 1:
-        return pybl.Move(result.moves[0])
-    return pybl.Move(result.sample_move(float(temperature), rng))
+        steps = search_steps(obs, **kwargs)
+    result = yield from _tagged(steps, evaluator)
+    return _chosen_move(result, temperature, rng)
 
 
 _evaluators = {}
@@ -187,29 +236,29 @@ def az_belief_move(obs: pybl.Observation, hand_checkpoint: str, checkpoint: str 
     hand_checkpoint: python -m az.hand_predict ... --out で保存した手札の予測ネットワーク
     その他の引数は az_move と同じ
     """
-    if not isinstance(obs, pybl.Observation):
-        raise TypeError("obs must be a pybl.Observation (use GameState.observe())")
-    moves = obs.get_legal_moves()
-    if len(moves) == 0:
-        if obs.is_terminal:
-            raise ValueError("the game is already over")
-        raise ValueError("it is not the observing player's turn")
+    return run_agent_steps(az_belief_move_steps(obs, hand_checkpoint, checkpoint, num_simulations, c_puct,
+                                                batch_size, fpu, fpu_reduction, temperature, device, rng))
+
+
+def az_belief_move_steps(obs: pybl.Observation, hand_checkpoint: str, checkpoint: str = CHECKPOINT,
+                         num_simulations: int = NUM_SIMULATIONS, c_puct: float = C_PUCT,
+                         batch_size: int = BATCH_SIZE, fpu: float = 0.0, fpu_reduction: float | None = None,
+                         temperature: float = 0.0, device: str = "cpu", rng: random.Random | None = None):
+    """az_belief_move と同じ手を, ネットワークの評価を外に任せるジェネレータとして選ぶ
+    (手札の予測ネットワークの評価はまとめずに, その場で行う)"""
+    moves = _legal_moves(obs)
     if len(moves) == 1:
         return moves[0]
-
     from az.hand_predict import predict_hand
-    from az.mcts import belief_world_sampler, search
+    from az.mcts import belief_world_sampler, search_steps
     rng = rng or _default_rng
     device = _device(device)
     evaluator = _evaluator(checkpoint, device)
     probs = predict_hand(_load_hand(hand_checkpoint, device), obs, device=device)
-    result = search(obs, evaluator, num_simulations=int(num_simulations), c_puct=float(c_puct),
-                    batch_size=int(batch_size), fpu=float(fpu),
-                    fpu_reduction=None if fpu_reduction is None else float(fpu_reduction),
-                    sample_world=belief_world_sampler(obs, probs, rng), rng=rng)
-    if len(result.moves) == 1:
-        return pybl.Move(result.moves[0])
-    return pybl.Move(result.sample_move(float(temperature), rng))
+    steps = search_steps(obs, **_search_kwargs(num_simulations, c_puct, batch_size, fpu, fpu_reduction, rng),
+                         sample_world=belief_world_sampler(obs, probs, rng))
+    result = yield from _tagged(steps, evaluator)
+    return _chosen_move(result, temperature, rng)
 
 
 def az_oracle_move(obs: pybl.Observation, state: pybl.GameState, reveal: str = "hand", checkpoint: str = CHECKPOINT,
@@ -223,28 +272,27 @@ def az_oracle_move(obs: pybl.Observation, state: pybl.GameState, reveal: str = "
             all なら山札の順番も含めて本当の局面を使う
     state: 本当の局面 (match.py が写しを渡す). その他の引数は az_move と同じ
     """
+    return run_agent_steps(az_oracle_move_steps(obs, state, reveal, checkpoint, num_simulations, c_puct,
+                                                batch_size, fpu, fpu_reduction, temperature, device, rng))
+
+
+def az_oracle_move_steps(obs: pybl.Observation, state: pybl.GameState, reveal: str = "hand",
+                         checkpoint: str = CHECKPOINT, num_simulations: int = NUM_SIMULATIONS,
+                         c_puct: float = C_PUCT, batch_size: int = BATCH_SIZE, fpu: float = 0.0,
+                         fpu_reduction: float | None = None, temperature: float = 0.0, device: str = "cpu",
+                         rng: random.Random | None = None):
+    """az_oracle_move と同じ手を, ネットワークの評価を外に任せるジェネレータとして選ぶ"""
     if not isinstance(obs, pybl.Observation):
         raise TypeError("obs must be a pybl.Observation (use GameState.observe())")
     if state.observe(obs.player) != obs:
         raise ValueError("state does not match obs")
-    moves = obs.get_legal_moves()
-    if len(moves) == 0:
-        if obs.is_terminal:
-            raise ValueError("the game is already over")
-        raise ValueError("it is not the observing player's turn")
+    moves = _legal_moves(obs)
     if len(moves) == 1:
         return moves[0]
-
-    from az.mcts import NetworkEvaluator, revealed_world_sampler, search
+    from az.mcts import revealed_world_sampler, search_steps
     rng = rng or _default_rng
-    device = _device(device)
-    evaluator = _evaluators.get((checkpoint, device))
-    if evaluator is None:
-        evaluator = _evaluators[(checkpoint, device)] = NetworkEvaluator(_load(checkpoint, device), device)
-    result = search(obs, evaluator, num_simulations=int(num_simulations), c_puct=float(c_puct),
-                    batch_size=int(batch_size), fpu=float(fpu),
-                    fpu_reduction=None if fpu_reduction is None else float(fpu_reduction),
-                    sample_world=revealed_world_sampler(state, str(reveal)), rng=rng)
-    if len(result.moves) == 1:
-        return pybl.Move(result.moves[0])
-    return pybl.Move(result.sample_move(float(temperature), rng))
+    evaluator = _evaluator(checkpoint, _device(device))
+    steps = search_steps(obs, **_search_kwargs(num_simulations, c_puct, batch_size, fpu, fpu_reduction, rng),
+                         sample_world=revealed_world_sampler(state, str(reveal)))
+    result = yield from _tagged(steps, evaluator)
+    return _chosen_move(result, temperature, rng)
