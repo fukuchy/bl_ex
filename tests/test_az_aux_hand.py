@@ -108,6 +108,6 @@ def test_fit_with_hand_weight(tmp_path):
     assert np.isfinite(val["hand"]) and np.isfinite(val["hand_uniform"]) and val["hand"] > 0
     loaded, _ = load_checkpoint(out)
     assert loaded.config.get("hand_head") and hasattr(loaded, "hand_out")
-    plain = fit(TokenNet(d_model=32, layers=1, heads=2), data, out=None, epochs=1, batch_size=64, device="cpu",
-                log=lambda *_: None)["val"]
+    plain = fit(TokenNet(d_model=32, layers=1, heads=2), data, out=None, epochs=1, batch_size=64, val_ratio=0.25,
+                device="cpu", log=lambda *_: None)["val"]
     assert "hand" not in plain

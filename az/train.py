@@ -85,8 +85,10 @@ def fit(model, dataset: dict, *, out, epochs: int = 1, batch_size: int = 1024, l
 
     def forward(planes, scalars):
         """順伝播: (方策のロジット, 価値, 相手の手札の残差ロジット または None).
-        混合精度なら bf16 で計算し, 損失は fp32 で計算できるように出力を fp32 に戻す"""
-        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp):
+        混合精度なら学習中は bf16 で計算し, 損失は fp32 で計算できるように出力を fp32 に戻す.
+        検証 (model.eval()) は fp32 で計算する: CPU の autocast では PyTorch が TransformerEncoderLayer の
+        推論用の高速な経路を止めず, bf16 の入力と fp32 の重みが混ざってエラーになるため"""
+        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and model.training):
             out = model.forward_with_hand(planes, scalars) if use_hand else (*model(planes, scalars), None)
         return tuple(None if x is None else x.float() for x in out)
 
