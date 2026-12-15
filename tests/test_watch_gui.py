@@ -54,15 +54,39 @@ def test_agent_labels():
 
 
 def test_app_plays_by_itself(root):  # noqa: F811
-    """操作しなくても終局まで進み, 結果が出る"""
+    """操作しなくても終局まで進み, 結果を間隔の分だけ出してから, 次の対局が始まる"""
     from watch_gui import WatchApp
     app = WatchApp(root, "random", "random", "1", 7, delay=0)
     monitor = []
     wait_until(root, lambda: monitor.append(len(app.game.log)) or app.game.state.is_terminal, timeout=60)
+    app.delay = 0.5
     assert app.game.error is None and len(app.game.log) == app.game.state.move_count
     assert all(b - a <= 1 for a, b in zip(monitor, monitor[1:]))        # 1 手ずつ表示する
-    assert app.status.cget("text").strip() == app.game.result_text().splitlines()[0]
-    assert "disabled" in str(app.pause_button.cget("state"))
+    assert app.status.cget("text").splitlines()[0] == app.game.result_text().splitlines()[0]
+    old, start = app.game, time.perf_counter()
+    wait_until(root, lambda: app.game is not old)
+    assert 0.3 <= time.perf_counter() - start < 1.0
+    assert app.game_args == ("random", "random", "1", 8)        # シードは 1 つ進める
+    wait_until(root, lambda: len(app.game.log) >= 2)
+    assert app.game.log[0][1] == "you"
+
+
+def test_app_pause_after_game(root):  # noqa: F811
+    """終局後に一時停止すると次の対局は始まらず, 1 手進めると, 一時停止したまま次の対局になる"""
+    from watch_gui import WatchApp
+    app = WatchApp(root, "random", "random", "random", None, delay=0)
+    wait_until(root, lambda: app.game.state.is_terminal, timeout=60)
+    app.on_pause()
+    old, end = app.game, time.time() + 0.5
+    wait_until(root, lambda: time.time() > end)
+    assert app.game is old and "一時停止中" in app.status.cget("text")
+    app.on_step()
+    wait_until(root, lambda: app.game is not old)
+    end = time.time() + 0.5
+    wait_until(root, lambda: time.time() > end)
+    assert app.paused and not app.game.log and app.game_args[3] is None
+    app.on_pause()
+    wait_until(root, lambda: len(app.game.log) >= 2)
 
 
 def test_app_waits_between_moves(root):  # noqa: F811

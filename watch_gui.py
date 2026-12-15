@@ -12,10 +12,12 @@
 
 エージェントの指定は match.py と同じ (省略時はどちらも abdeck). --delay は 1 手ごとの間隔 (省略時は 1.5 秒).
 エージェントが間隔より長く考えたときは, 考え終わりしだい次の手を表示する.
+終局すると, 結果を 1 手分の間隔だけ表示してから, 同じエージェントで次の対局を自動で始める.
+--seed N を指定したときは, 次の対局のシードを N+1, N+2, ... とする (同じ対局を繰り返さないため).
 
 操作:
     「一時停止」/ スペース    自動で進めるのを止める / 再開する
-    「1 手進める」/ →         一時停止して 1 手だけ進める
+    「1 手進める」/ →         一時停止して 1 手だけ進める (終局後なら次の対局を始める)
     「間隔」                  1 手ごとの間隔を変える (対局の途中でも変えられる)
     「新しい対局」の欄で, エージェント・先手・シードを変えて対局し直せる.
 
@@ -92,6 +94,7 @@ class WatchApp(App):
 
     open_hands = True
     highlight = ("you", "agent")
+    result_note = "続けて次の対局を始めます"
 
     def __init__(self, root, spec1: str, spec2: str, first: str = "random", seed: int | None = None,
                  delay: float = DEFAULT_DELAY):
@@ -126,7 +129,7 @@ class WatchApp(App):
         box.bind("<<ComboboxSelected>>", self.on_delay)
 
     def update_controls(self) -> None:
-        state = "normal" if self.game.agent_turn else "disabled"
+        state = "normal" if self.game.error is None else "disabled"
         self.pause_button.configure(text="再開" if self.paused else "一時停止", state=state)
         self.step_button.configure(state=state)
 
@@ -160,10 +163,16 @@ class WatchApp(App):
     def start(self, *args) -> bool:
         if not super().start(*args):    # 指定の誤り (前の対局はそのまま続く)
             return False
-        self.paused = self.step = False
+        self.game_args = args
+        self.step = False
         self.pending = None
         self.redraw()
         return True
+
+    def next_game(self) -> None:
+        """同じエージェントで次の対局を始める (一時停止はそのまま)"""
+        spec1, spec2, first, seed = self.game_args
+        self.start(spec1, spec2, first, None if seed is None else seed + 1)
 
     def advance(self) -> None:
         self.shown_at = time.perf_counter()
@@ -175,29 +184,31 @@ class WatchApp(App):
 
     def _poll(self) -> None:
         super()._poll()
-        if self.pending is not None and self.due():
+        if self.game is None or self.game.error is not None:
+            return
+        if self.pending is not None and (self.due() or self.pending[2] is not None):    # エラーはすぐに知らせる
             pending, self.pending, self.step = self.pending, None, False
             super().receive(*pending)
-        elif self.game is not None and self.game.agent_turn:
+        elif self.game.state.is_terminal and self.due():
+            self.next_game()
+        else:
             self.update_status()
 
     def due(self) -> bool:
-        """考え終わった手を盤面に出してよいか (エラーはすぐに知らせる)"""
-        if self.step or self.pending[2] is not None:
-            return True
-        return not self.paused and time.perf_counter() - self.shown_at >= self.delay
+        """次の手 (終局後は次の対局) に進んでよいか"""
+        return self.step or (not self.paused and time.perf_counter() - self.shown_at >= self.delay)
 
     # --- 入力 -------------------------------------------------------------------
 
     def on_pause(self) -> None:
-        if self.game.agent_turn:
+        if self.game.error is None:
             self.paused = not self.paused
             self.step = False
             self.update_controls()
             self.update_status()
 
     def on_step(self) -> None:
-        if self.game.agent_turn:
+        if self.game.error is None:
             self.paused = self.step = True
             self.update_controls()
             self.update_status()
@@ -224,7 +235,10 @@ class WatchApp(App):
         first = {label: key for key, label in FIRST_LABELS.items()}[self.first_var.get()]
         spec1, spec2 = (var.get().strip() or DEFAULT_AGENT for var in self.spec_vars)
         self.root.focus_set()
-        self.start(spec1, spec2, first, seed)
+        if self.start(spec1, spec2, first, seed):
+            self.paused = False
+            self.update_controls()
+            self.update_status()
 
     # --- 描画 -------------------------------------------------------------------
 
@@ -232,16 +246,17 @@ class WatchApp(App):
         """1 行目に手番 (または結果), 2 行目に進み具合. 行数を変えず, 下の部品が上下に動かないようにする"""
         game = self.game
         color = INK
+        now = time.perf_counter()
+        wait = f"{max(0.0, self.delay - (now - self.shown_at)):.1f} 秒"
         if game.error:
             text = "エラーで止まりました\n"
         elif game.state.is_terminal:
-            text = game.result_text().splitlines()[0] + "\n"
+            text = game.result_text().splitlines()[0] + "\n" + ("一時停止中" if self.paused else f"次の対局まで {wait}")
         else:
-            now = time.perf_counter()
             if self.pending is None and self.thinking_since is not None:
                 detail = f"考えています… {now - self.thinking_since:.1f} 秒"
             else:
-                detail = f"次の手まで {max(0.0, self.delay - (now - self.shown_at)):.1f} 秒"
+                detail = f"次の手まで {wait}"
             text = f"{game.name(game.side)} の番\n" + ("一時停止中" if self.paused else detail)
             color = YOU if game.side == "you" else AGENT
         self.status.configure(text=text, fg=color)

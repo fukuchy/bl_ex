@@ -205,6 +205,7 @@ class App:
 
     open_hands = False              # 対局中も相手の手札の表を見せるか
     highlight = ("agent",)          # 直前の着手のカードに枠を付ける側
+    result_note = "右の「新しい対局」で続けて対局できます"
 
     def __init__(self, root, *args):
         """args は start と同じ (エージェントの指定, 先手, シード)"""
@@ -630,7 +631,7 @@ class App:
         self.round_rect(x0, y0, x1, y1, 12, fill="#ffffff", outline=color, width=3)
         lines = game.result_text().splitlines()
         self.canvas.create_text((x0 + x1) / 2, y0 + 30, text=lines[0], font=self.cpx(24, "bold"), fill=color)
-        note = (lines[1] + "　" if len(lines) > 1 else "") + "右の「新しい対局」で続けて対局できます"
+        note = (lines[1] + "　" if len(lines) > 1 else "") + self.result_note
         self.canvas.create_text((x0 + x1) / 2, y1 - 20, text=note, font=self.cpx(12), fill=MUTED)
 
     def draw_card(self, x, y, w, h, card: int, font_size=16, highlight=False, dim=False, selected=False, tags=()):
