@@ -57,6 +57,9 @@ def agent_label(spec: str) -> str:
 class Game:
     """1局分の状態と進行 (画面とは独立. エージェントを考えさせるのは呼び出し側)"""
 
+    my_label = "あなた"             # "you" の側 (画面の下) の名前
+    my_win_text = "あなたの勝ちです！"
+
     def __init__(self, agent_spec: str, first: str = "random", seed: int | None = None):
         if first not in FIRST_CHOICES:
             raise ValueError(f"先手の指定が不正です: {first}")
@@ -91,6 +94,15 @@ class Game:
     @property
     def agent_turn(self) -> bool:
         return bool(not self.state.is_terminal and self.state.side_to_move == self.opp and self.error is None)
+
+    @property
+    def side(self) -> str:
+        """手番の側 ("you" / "agent")"""
+        return "you" if self.state.side_to_move == self.me else "agent"
+
+    def name(self, who: str) -> str:
+        """画面に出す名前 (who: "you" / "agent")"""
+        return self.my_label if who == "you" else self.label
 
     def legal_moves(self) -> list:
         """あなたの合法手 (あなたの手番でなければ空)"""
@@ -135,7 +147,7 @@ class Game:
         if winner == pybl.NULL_PLAYER:
             text = "引き分けです"
         elif winner == self.me:
-            text = "あなたの勝ちです！"
+            text = self.my_win_text
         else:
             text = f"{self.label} の勝ちです"
         if self.state.is_forced_termination:
@@ -189,9 +201,13 @@ def _pick_font(families) -> str:
 
 
 class App:
-    """対局のウィンドウ"""
+    """対局のウィンドウ. エージェント同士の対局を見る watch_gui.py も, このクラスを継承して同じ画面を使う"""
 
-    def __init__(self, root, agent_spec: str, first: str, seed: int | None):
+    open_hands = False              # 対局中も相手の手札の表を見せるか
+    highlight = ("agent",)          # 直前の着手のカードに枠を付ける側
+
+    def __init__(self, root, *args):
+        """args は start と同じ (エージェントの指定, 先手, シード)"""
         import tkinter as tk
         from tkinter import font as tkfont, ttk
 
@@ -233,8 +249,7 @@ class App:
         self.status.pack(fill="x")
         self.info = tk.Label(side, text="", font=self.font, bg=BG, fg=MUTED, anchor="w", justify="left")
         self.info.pack(fill="x", pady=(4, 6))
-        self.pass_button = ttk.Button(side, text="パス", command=self.on_pass)
-        self.pass_button.pack(fill="x")
+        self.build_controls(side)
 
         tk.Label(side, text="棋譜", font=self.font_bold, bg=BG, fg=MUTED, anchor="w").pack(fill="x", pady=(12, 2))
         log_frame = tk.Frame(side, bg=BG)
@@ -251,6 +266,35 @@ class App:
 
         box = tk.LabelFrame(side, text=" 新しい対局 ", font=self.font_bold, bg=BG, fg=MUTED, padx=8, pady=6)
         box.pack(fill="x", pady=(12, 0))
+        self.build_new_game(box, *args)
+        self.message = tk.Label(side, text="", font=self.font_small, bg=BG, fg=AGENT, anchor="w", justify="left",
+                                wraplength=300)
+        self.message.pack(fill="x", pady=(6, 0))
+
+        self.canvas.tag_bind("hand", "<Button-1>", self.on_hand_click)
+        self.canvas.tag_bind("target", "<Button-1>", self.on_column_click)
+        for tag in ("hand", "target"):
+            self.canvas.tag_bind(tag, "<Enter>", lambda _e: self.canvas.configure(cursor="hand2"))
+            self.canvas.tag_bind(tag, "<Leave>", lambda _e: self.canvas.configure(cursor=""))
+        root.bind("<Key>", self.on_key)
+        root.report_callback_exception = self.report_error
+        # 画面の処理が止まったら, C のスレッドが全スレッドのスタックを出す (GIL を持ったまま止まっていても出せる)
+        self.canvas.bind("<Destroy>", lambda _e: faulthandler.cancel_dump_traceback_later())
+        root.after(100, self.poll)
+
+        self.start(*args)
+
+    def build_controls(self, side) -> None:
+        """右の欄の, 対局中に使うボタンを作る"""
+        self.pass_button = self.ttk.Button(side, text="パス", command=self.on_pass)
+        self.pass_button.pack(fill="x")
+
+    def update_controls(self) -> None:
+        self.pass_button.configure(state="normal" if int(pybl.PASS_MOVE) in self.game.legal_moves() else "disabled")
+
+    def build_new_game(self, box, agent_spec: str, first: str, seed: int | None) -> None:
+        """「新しい対局」の欄を作る"""
+        tk, ttk = self.tk, self.ttk
         tk.Label(box, text="相手 (match.py と同じ指定)", font=self.font_small, bg=BG, fg=MUTED,
                  anchor="w").grid(row=0, column=0, columnspan=4, sticky="w")
         self.agent_var = tk.StringVar(value=agent_spec)
@@ -267,22 +311,6 @@ class App:
         box.grid_columnconfigure(3, weight=1)
         ttk.Button(box, text="対局を始める", command=self.on_new_game).grid(row=3, column=0, columnspan=4,
                                                                          sticky="ew", pady=(8, 0))
-        self.message = tk.Label(side, text="", font=self.font_small, bg=BG, fg=AGENT, anchor="w", justify="left",
-                                wraplength=300)
-        self.message.pack(fill="x", pady=(6, 0))
-
-        self.canvas.tag_bind("hand", "<Button-1>", self.on_hand_click)
-        self.canvas.tag_bind("target", "<Button-1>", self.on_column_click)
-        for tag in ("hand", "target"):
-            self.canvas.tag_bind(tag, "<Enter>", lambda _e: self.canvas.configure(cursor="hand2"))
-            self.canvas.tag_bind(tag, "<Leave>", lambda _e: self.canvas.configure(cursor=""))
-        root.bind("<Key>", self.on_key)
-        root.report_callback_exception = self.report_error
-        # 画面の処理が止まったら, C のスレッドが全スレッドのスタックを出す (GIL を持ったまま止まっていても出せる)
-        self.canvas.bind("<Destroy>", lambda _e: faulthandler.cancel_dump_traceback_later())
-        root.after(100, self.poll)
-
-        self.start(agent_spec, first, seed)
 
     def px(self, size: float, *style) -> tuple:
         """文字の大きさをピクセルで指定したフォント (画面の拡大率を掛ける). 右の欄に使う"""
@@ -317,11 +345,15 @@ class App:
 
     # --- 対局の進行 -----------------------------------------------------------
 
-    def start(self, agent_spec: str, first: str, seed: int | None) -> bool:
-        self.message.configure(text=f"{agent_spec} を読み込んでいます...")
+    def make_game(self, agent_spec: str, first: str, seed: int | None) -> Game:
+        return Game(agent_spec, first, seed)
+
+    def start(self, *args) -> bool:
+        """対局を始める. args は make_game の引数 (エージェントの指定, 先手, シード)"""
+        self.message.configure(text="エージェントを読み込んでいます...")
         self.root.update_idletasks()
         try:
-            game = Game(agent_spec, first, seed)
+            game = self.make_game(*args)
         except ValueError as e:
             self.message.configure(text=str(e))
             return False
@@ -330,7 +362,7 @@ class App:
         self.game = game
         self.selected = None
         self.thinking_since = None
-        self.root.title(f"バトルライン — あなた vs {game.label}")
+        self.root.title(f"バトルライン — {game.my_label} vs {game.label}")
         self.advance()
         return True
 
@@ -383,22 +415,28 @@ class App:
                 if game_id != self.game_id:            # 考えている間に新しい対局が始まった
                     continue
                 self.thinking_since = None
-                if error is None:
-                    try:
-                        self.game.play(move, "agent", elapsed)
-                    except ValueError:
-                        error = f"{self.game.label} が非合法手を返しました: {move!r}"
-                if error is not None:
-                    self.game.error = error
-                    self.message.configure(text=error.strip().splitlines()[-1])
-                    print(error, flush=True)
-                    self.redraw()
-                    continue
-                self.advance()
+                self.receive(move, elapsed, error)
         except queue.Empty:
             pass
         if self.thinking_since is not None:
             self.update_status()
+
+    def receive(self, move, elapsed: float | None, error: str | None) -> None:
+        """エージェントの手 (または考えている間に起きたエラー) を盤面に反映する"""
+        game = self.game
+        if error is None:
+            who = game.side
+            try:
+                game.play(move, who, elapsed)
+            except ValueError:
+                error = f"{game.name(who)} が非合法手を返しました: {move!r}"
+        if error is not None:
+            game.error = error
+            self.message.configure(text=error.strip().splitlines()[-1])
+            print(error, flush=True)
+            self.redraw()
+            return
+        self.advance()
 
     def play(self, move: int) -> None:
         if not self.game.my_turn:
@@ -486,9 +524,9 @@ class App:
         claimed_you = bin(state.get_claimed_flags(game.me)).count("1")
         claimed_agent = bin(state.get_claimed_flags(game.opp)).count("1")
         self.info.configure(text=f"{game.turn} 手目　山札 {state.deck_count} 枚\n"
-                                 f"確保　あなた {claimed_you} - {claimed_agent} {game.label}\n"
-                                 f"先手　{'あなた' if state.first_player == game.me else game.label}")
-        self.pass_button.configure(state="normal" if int(pybl.PASS_MOVE) in game.legal_moves() else "disabled")
+                                 f"確保　{game.my_label} {claimed_you} - {claimed_agent} {game.label}\n"
+                                 f"先手　{game.name('you' if state.first_player == game.me else 'agent')}")
+        self.update_controls()
         self.draw_board()
         self.draw_log()
 
@@ -500,12 +538,12 @@ class App:
         c.delete("all")
         targets = self.target_flags()
         last = None
-        if game.last_move and game.last_move[0] == "agent" and game.last_move[1] != pybl.PASS_MOVE:
+        if game.last_move and game.last_move[0] in self.highlight and game.last_move[1] != pybl.PASS_MOVE:
             last = int(pybl.move_card(game.last_move[1]))
 
-        # 相手の手札 (終局後は表を見せる)
+        # 相手の手札 (終局後と, open_hands のときは表を見せる)
         c.create_text(MARGIN, MARGIN + 14, text=f"{game.label} の陣地", anchor="w", font=self.cpx(14, "bold"), fill=AGENT)
-        if state.is_terminal:
+        if state.is_terminal or self.open_hands:
             cards = sorted_cards(state.get_hand(game.opp))
             x = BOARD_W - MARGIN - len(cards) * 40
             c.create_text(x - 8, MARGIN + 14, text="手札:" if cards else "手札: なし", anchor="e",
@@ -558,7 +596,7 @@ class App:
             c.create_text(cx, cy, text=str(i + 1), font=self.cpx(14, "bold"), fill=ink, tags=tags)
 
         # あなたの手札
-        c.create_text(MARGIN, BOARD_BOTTOM + 17, text="あなた の陣地 / 手札", anchor="w", font=self.cpx(14, "bold"), fill=YOU)
+        c.create_text(MARGIN, BOARD_BOTTOM + 17, text=f"{game.my_label} の陣地 / 手札", anchor="w", font=self.cpx(14, "bold"), fill=YOU)
         hint = ""
         if game.my_turn:
             hint = ("カードをクリックして選ぶ" if self.selected is None
@@ -631,7 +669,7 @@ class App:
         log.delete("1.0", "end")
         for turn, who, move, elapsed, note, claims in game.log:
             log.insert("end", f"{turn:>3}  ", "muted")
-            log.insert("end", "あなた" if who == "you" else game.label, who)
+            log.insert("end", game.name(who), who)
             log.insert("end", f": {move}")
             if elapsed is not None:
                 log.insert("end", f"  ({elapsed:.2f} 秒)", "muted")
@@ -640,12 +678,27 @@ class App:
             log.insert("end", "\n")
             for flag, owner in claims:
                 log.insert("end", f"       → フラッグ {flag + 1} を")
-                log.insert("end", "あなた" if owner == "you" else game.label, owner)
+                log.insert("end", game.name(owner), owner)
                 log.insert("end", "が確保\n")
         if game.state.is_terminal:
             log.insert("end", "\n" + game.result_text() + "\n", "you" if game.state.winner == game.me else "agent")
         log.configure(state="disabled")
         log.see("end")
+
+
+def create_root():
+    """tkinter のウィンドウを作る"""
+    try:
+        import tkinter as tk
+    except ImportError:
+        raise SystemExit("tkinter が使えません. tkinter 付きの Python (python.org の配布版など) で実行してください")
+    if sys.platform == "win32":
+        try:                            # 高 DPI の画面で文字がぼやけないようにする
+            import ctypes
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except (AttributeError, OSError):
+            pass
+    return tk.Tk()
 
 
 def main():
@@ -657,18 +710,8 @@ def main():
     parser.add_argument("--seed", type=int, default=None, help="乱数シード (配札とエージェントの乱数を固定する)")
     args = parser.parse_args()
 
-    try:
-        import tkinter as tk
-    except ImportError:
-        raise SystemExit("tkinter が使えません. tkinter 付きの Python (python.org の配布版など) で実行してください")
-    if sys.platform == "win32":
-        try:                            # 高 DPI の画面で文字がぼやけないようにする
-            import ctypes
-            ctypes.windll.shcore.SetProcessDpiAwareness(1)
-        except (AttributeError, OSError):
-            pass
     load_agent(args.agent)              # ウィンドウを開く前に, 指定の誤りを知らせる (誤りなら SystemExit)
-    root = tk.Tk()
+    root = create_root()
     App(root, args.agent, args.first, args.seed)
     root.mainloop()
 
