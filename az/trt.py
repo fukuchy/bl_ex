@@ -178,10 +178,23 @@ def engine_key(model, device) -> str:
     return h.hexdigest()[:24]
 
 
+_LOGGER = None
+
+
+def _logger():
+    """TensorRT のログの出力先. TensorRT はプロセスで 1 つしか使わないので, 作ったものを使い回す
+    (別のものを渡すと, 推論を始めるたびに警告が出る)"""
+    global _LOGGER
+    if _LOGGER is None:
+        import tensorrt as trt
+        _LOGGER = trt.Logger(trt.Logger.WARNING)
+    return _LOGGER
+
+
 def build_engine(onnx: bytes, log=print) -> bytes:
     """ONNX から fp16 の TensorRT のエンジンを作り, その内容 (保存できるバイト列) を返す"""
     import tensorrt as trt
-    logger = trt.Logger(trt.Logger.WARNING)
+    logger = _logger()
     builder = trt.Builder(logger)
     flags = 0
     if int(trt.__version__.split(".")[0]) < 10:         # TensorRT 8 では明示的なバッチの次元を指定する
@@ -282,7 +295,7 @@ class TrtRunner:
             self.device = torch.device("cuda", torch.cuda.current_device())
         with torch.cuda.device(self.device):
             engine = load_or_build_engine(model, self.device, cache, log)
-            self.logger = trt.Logger(trt.Logger.WARNING)
+            self.logger = _logger()
             self.runtime = trt.Runtime(self.logger)
             self.engine = self.runtime.deserialize_cuda_engine(engine)
             if self.engine is None:
