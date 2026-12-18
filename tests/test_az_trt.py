@@ -36,6 +36,7 @@ def test_export_module_matches_token_net(hand_head):
 
 def test_export_onnx():
     torch = pytest.importorskip("torch")
+    pytest.importorskip("onnx")
     onnx = trt.export_onnx(_token_net(torch))
     assert isinstance(onnx, bytes) and len(onnx) > 10_000
     ort = pytest.importorskip("onnxruntime")
@@ -53,7 +54,7 @@ def fake_build(monkeypatch):
     """エンジンを作る部分を偽物にする (キャッシュとロックの仕組みだけを調べる). 作った回数を数える"""
     calls = []
     monkeypatch.setattr(trt, "engine_key", lambda model, device: f"key{model}")
-    monkeypatch.setattr(trt, "export_onnx", lambda model: b"onnx")
+    monkeypatch.setattr(trt, "export_onnx", lambda model, **kwargs: b"onnx")
 
     def build(onnx, log=print):
         calls.append(onnx)

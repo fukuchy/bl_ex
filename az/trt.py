@@ -5,13 +5,15 @@ PyTorch の fp16 の推論では, 行列の積の間の細かい処理 (LayerNor
 探索と学習は何も変わらず, 推論の数値が fp16 の丸めの分だけ違う.
 
 流れ:
-    1. ネットワークを ONNX に書き出す (fp32). TokenNet は, 書き出しやすい同じ計算 (ExportTokenNet) に置き換える
-       (PyTorch の Transformer の推論用の高速な経路は ONNX に書き出せないため)
-    2. TensorRT で fp16 のエンジンを作る (1 分程度). バッチの大きさは 1〜MAX_BATCH (それより大きければ分けて評価する)
+    1. ネットワークを fp16 の ONNX に書き出す (入出力は fp32 で, 中で fp16 に変換する). TokenNet は, 書き出しやすい
+       同じ計算 (ExportTokenNet) に置き換える (PyTorch の Transformer の推論用の高速な経路は ONNX に書き出せないため)
+    2. TensorRT のエンジンを作る (1 分程度). 精度は ONNX の型の通り (fp16) にする. 新しい TensorRT は型を ONNX の通りに
+       使う方式 (strongly typed) だけになり, 「fp16 で計算して」という指定 (BuilderFlag.FP16) が無いため.
+       バッチの大きさは 1〜MAX_BATCH (それより大きければ分けて評価する)
     3. エンジンはファイルに保存して使い回す (trt_cache/. 重み・TensorRT の版・GPU が同じなら作り直さない).
        自己対戦の複数のプロセスが同時に同じエンジンを求めたときは, 1 つのプロセスだけが作り, 他はそれを待つ
 
-使うには, Windows などの GPU の環境で pip install tensorrt を行い, 環境変数 BL_PRECISION=trt を設定する.
+使うには, Windows などの GPU の環境で pip install tensorrt onnx を行い (onnx は ONNX への書き出しに要る), 環境変数 BL_PRECISION=trt を設定する.
     python -m az.bench_infer --checkpoint runs/az11/checkpoints/gen_0100.pt --precisions fp16 trt
 """
 import copy
@@ -40,8 +42,9 @@ OUTPUTS = ("logits", "value")
 
 
 def available() -> bool:
-    """TensorRT が使えるか (tensorrt を読み込めて, CUDA が使える)"""
+    """TensorRT が使えるか (tensorrt と onnx を読み込めて, CUDA が使える)"""
     try:
+        import onnx  # noqa: F401
         import tensorrt  # noqa: F401
         import torch
     except ImportError:
@@ -115,18 +118,38 @@ def _export_module(model):
             weights = torch.softmax(q @ k.transpose(-1, -2) * (1.0 / math.sqrt(d // heads)), -1)
             return mha.out_proj((weights @ v).transpose(1, 2).reshape(-1, n, d))
 
+    class Cast(nn.Module):
+        """入力 (fp32) を dtype に変換してネットワークに渡し, 出力を fp32 に戻す"""
+
+        def __init__(self, inner, dtype):
+            super().__init__()
+            self.inner, self.dtype = inner, dtype
+
+        def forward(self, planes, scalars):
+            logits, value = self.inner(planes.to(self.dtype), scalars.to(self.dtype))
+            return logits.float(), value.float()
+
     model = copy.deepcopy(model).float().cpu().eval()
-    if model.config.get("arch") == "token":
-        return ExportTokenNet(model).eval()
-    return model
+    inner = ExportTokenNet(model).eval() if model.config.get("arch") == "token" else model
+    return Cast(inner, torch.float32).eval()
 
 
-def export_onnx(model) -> bytes:
-    """ネットワークを ONNX (fp32, バッチの大きさは可変) に書き出して, その内容を返す"""
+def export_onnx(model, half: bool = False, device="cpu") -> bytes:
+    """ネットワークを ONNX (バッチの大きさは可変) に書き出して, その内容を返す.
+    入出力はどちらも fp32. half なら中の計算 (重みを含む) を fp16 にする (device で書き出す. CPU では fp16 の計算が
+    使えないことがあるので cuda を渡す)"""
     import torch
+    try:
+        import onnx  # noqa: F401     (PyTorch の ONNX への書き出しが使う)
+    except ImportError:
+        raise ImportError("onnx が入っていません (pip install onnx)") from None
     module = _export_module(model)
-    planes = torch.zeros(2, F.NUM_PLANES, *F.PLANE_SHAPE)
-    scalars = torch.zeros(2, F.NUM_SCALARS)
+    if half:
+        module.inner.half()
+        module.dtype = torch.float16
+    module = module.to(device)
+    planes = torch.zeros(2, F.NUM_PLANES, *F.PLANE_SHAPE, device=device)
+    scalars = torch.zeros(2, F.NUM_SCALARS, device=device)
     extra = {"dynamo": False} if "dynamo" in inspect.signature(torch.onnx.export).parameters else {}
     buffer = io.BytesIO()
     with torch.no_grad():
@@ -148,7 +171,7 @@ def engine_key(model, device) -> str:
     props = torch.cuda.get_device_properties(device)
     h.update(json.dumps({"config": model.config, "trt": trt.__version__, "torch": torch.__version__,
                          "gpu": props.name, "cc": [props.major, props.minor], "batch": [OPT_BATCH, MAX_BATCH],
-                         "version": 1}, sort_keys=True).encode())
+                         "version": 2}, sort_keys=True).encode())
     for name, tensor in sorted(model.state_dict().items()):
         h.update(name.encode())
         h.update(tensor.detach().float().cpu().numpy().tobytes())
@@ -170,7 +193,8 @@ def build_engine(onnx: bytes, log=print) -> bytes:
         raise RuntimeError(f"TensorRT が ONNX を読めませんでした:\n{errors}")
     config = builder.create_builder_config()
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 1 << 30)
-    config.set_flag(trt.BuilderFlag.FP16)
+    if hasattr(trt.BuilderFlag, "FP16"):    # 古い TensorRT (型を ONNX の通りに使う方式だけになる前) では fp16 を許す
+        config.set_flag(trt.BuilderFlag.FP16)
     profile = builder.create_optimization_profile()
     shapes = {"planes": (F.NUM_PLANES, *F.PLANE_SHAPE), "scalars": (F.NUM_SCALARS,)}
     for name, shape in shapes.items():
@@ -180,7 +204,7 @@ def build_engine(onnx: bytes, log=print) -> bytes:
     serialized = builder.build_serialized_network(network, config)
     if serialized is None:
         raise RuntimeError("TensorRT のエンジンを作れませんでした (上の TensorRT のメッセージを見てください)")
-    log(f"  TensorRT のエンジンを作りました ({time.perf_counter() - start:.0f} 秒)")
+    log(f"  TensorRT {trt.__version__} のエンジンを作りました ({time.perf_counter() - start:.0f} 秒)")
     return bytes(serialized)
 
 
@@ -224,7 +248,7 @@ def load_or_build_engine(model, device, cache: Path | None = None, log=None) -> 
             if path.exists():       # ロックを取る直前に他のプロセスが作り終えた
                 continue
             log(f"TensorRT のエンジンを作っています (初回だけ. 鍵 {key}) ...")
-            engine = build_engine(export_onnx(model), log)
+            engine = build_engine(export_onnx(model, half=True, device=device), log)
             temp = path.with_suffix(f".tmp{os.getpid()}")
             temp.write_bytes(engine)
             os.replace(temp, path)
