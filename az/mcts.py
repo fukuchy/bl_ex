@@ -63,7 +63,7 @@ except ImportError:
     Node = _PyNode
 
 
-PRECISIONS = ("fp16", "autocast", "fp32")
+PRECISIONS = ("fp16", "autocast", "fp32", "trt")
 
 
 class NetworkEvaluator:
@@ -74,6 +74,8 @@ class NetworkEvaluator:
               推論用の高速な経路 (複数の計算をまとめた GPU の処理) が使われる
         autocast: 重みは fp32 のまま, autocast で半精度にする (以前の方式. 高速な経路は使われない)
         fp32: 単精度
+        trt: TensorRT の fp16 のエンジン (az/trt.py. cuda だけ. pip install tensorrt が必要).
+             初回はエンジンを作るので 1 分程度かかる (trt_cache/ に保存して使い回す)
         省略時は, GPU (cuda) なら環境変数 BL_PRECISION (無ければ fp16), それ以外の装置なら fp32
     fp16 では渡されたネットワークを複製して半精度にする (azp など, 同じネットワークを fp32 で使う側に影響しない)
     """
@@ -89,6 +91,11 @@ class NetworkEvaluator:
         if precision not in PRECISIONS:
             raise ValueError(f"precision must be one of {PRECISIONS}: {precision!r}")
         self.precision = precision
+        if precision == "trt":
+            from az.trt import TrtRunner
+            self.model, self.runner = None, TrtRunner(model, self.device)
+            return
+        self.runner = None
         model = model.to(self.device)
         if precision == "fp16":
             model = copy.deepcopy(model).half()
@@ -96,6 +103,8 @@ class NetworkEvaluator:
         self.dtype = torch.float16 if precision == "fp16" else torch.float32
 
     def __call__(self, planes: np.ndarray, scalars: np.ndarray) -> tuple:
+        if self.runner is not None:
+            return self.runner(planes, scalars)
         torch = self.torch
         with torch.inference_mode():
             p = torch.as_tensor(planes, device=self.device).to(self.dtype)     # uint8 のまま転送してから変換する

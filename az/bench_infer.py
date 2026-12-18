@@ -9,6 +9,9 @@
 
     python -m az.bench_infer --checkpoint runs/az11/checkpoints/gen_0021.pt
     python -m az.bench_infer --checkpoint runs/az11/checkpoints/gen_0021.pt --data runs/az11/data/gen_0034 --batch-sizes 233 460
+    python -m az.bench_infer --checkpoint runs/az11/checkpoints/gen_0100.pt --precisions fp16 trt --batch-sizes 233 512
+
+trt (TensorRT) は tensorrt が入っているときだけ既定で比べる (初回はエンジンを作るので 1 分程度かかる).
 
 bl_ex のディレクトリで実行する.
 """
@@ -21,6 +24,7 @@ import numpy as np
 
 import pybl
 from az import features as F
+from az import trt
 from az.mcts import PRECISIONS, NetworkEvaluator
 
 
@@ -105,7 +109,8 @@ def main():
     parser.add_argument("--data", default=None, help="局面を取る自己対戦の棋譜のディレクトリ (省略時はランダムに指した局)")
     parser.add_argument("--batch-sizes", type=int, nargs="+", default=[233, 460],
                         help="1回に評価する局面の数 (自己対戦の同時 32 局で平均 233, 64 局でその約2倍)")
-    parser.add_argument("--precisions", nargs="+", default=list(PRECISIONS), choices=PRECISIONS)
+    parser.add_argument("--precisions", nargs="+", choices=PRECISIONS,
+                        default=[p for p in PRECISIONS if p != "trt" or trt.available()])
     parser.add_argument("--repeats", type=int, default=300, help="時間を測る呼び出しの回数")
     args = parser.parse_args()
 
@@ -121,8 +126,9 @@ def main():
           + f", 局面 {'棋譜 ' + args.data if args.data else 'ランダムに指した局'}")
 
     rows = compare(model, args.device, planes, scalars, masks, args.batch_sizes, args.precisions, args.repeats)
-    base = {row["batch"]: row["ms"] for row in rows if row["precision"] == "autocast"}
-    print(f"\n{'方式':<9} {'バッチ':>6} {'ms/回':>8} {'局面/秒':>9} {'対autocast':>10} {'高速経路':>8} "
+    base_name = "autocast" if "autocast" in args.precisions else rows[0]["precision"]   # 速さの比の基準
+    base = {row["batch"]: row["ms"] for row in rows if row["precision"] == base_name}
+    print(f"\n{'方式':<9} {'バッチ':>6} {'ms/回':>8} {'局面/秒':>9} {'対' + base_name:>10} {'高速経路':>8} "
           f"{'価値の差 最大':>13} {'平均':>9} {'確率の差 最大':>13} {'最善手の一致':>12}")
     for row in rows:
         ratio = f"{base[row['batch']] / row['ms']:.2f}倍" if row["batch"] in base else "-"

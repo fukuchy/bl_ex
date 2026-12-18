@@ -17,6 +17,9 @@ data/
 checkpoints/
 runs/
 
+# TensorRT のエンジン (az/trt.py)
+trt_cache/
+
 # Cython の拡張のビルド (python setup.py build_ext --inplace)
 build/
 az/_fast.c
