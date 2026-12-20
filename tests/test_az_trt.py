@@ -8,22 +8,28 @@ import pytest
 from az import trt
 
 
-def _token_net(torch, hand_head=False):
+def _token_net(torch, hand_head=False, oracle=False):
     from az.model import TokenNet
     torch.manual_seed(0)
-    model = TokenNet(d_model=32, layers=2, heads=2, hand_head=hand_head)
+    model = TokenNet(d_model=32, layers=2, heads=2, hand_head=hand_head, oracle=oracle)
     for p in model.parameters():            # 0 で初期化された重み (補助の出力) も含め, 値を散らす
         torch.nn.init.normal_(p, std=0.2)
     return model.eval()
 
 
-@pytest.mark.parametrize("hand_head", [False, True])
-def test_export_module_matches_token_net(hand_head):
+@pytest.mark.parametrize("hand_head,oracle", [(False, False), (True, False), (False, True)])
+def test_export_module_matches_token_net(hand_head, oracle):
     """ONNX に書き出す計算 (ExportTokenNet) は, fp32 で TokenNet.forward と同じ値になる"""
     torch = pytest.importorskip("torch")
+    from az import features as F
     from az.bench_infer import random_positions
-    model = _token_net(torch, hand_head)
+    model = _token_net(torch, hand_head, oracle)
     planes, scalars, _ = random_positions(40, seed=2)
+    if oracle:      # 公開カードの入力も散らす
+        rng = np.random.default_rng(0)
+        codes = rng.integers(0, 48, size=(len(planes), F.NUM_CARDS)) * (rng.random((len(planes), F.NUM_CARDS)) < 0.3)
+        planes = np.concatenate([planes.astype(np.float32), F.oracle_planes(codes)], 1)
+        scalars = np.concatenate([scalars, rng.random((len(scalars), 1)).astype(np.float32)], 1)
     p, s = torch.as_tensor(planes).float(), torch.as_tensor(scalars).float()
     module = trt._export_module(model)
     with torch.no_grad():
@@ -56,7 +62,7 @@ def fake_build(monkeypatch):
     monkeypatch.setattr(trt, "engine_key", lambda model, device: f"key{model}")
     monkeypatch.setattr(trt, "export_onnx", lambda model, **kwargs: b"onnx")
 
-    def build(onnx, log=print):
+    def build(onnx, log=print, **kwargs):
         calls.append(onnx)
         return b"engine"
     monkeypatch.setattr(trt, "build_engine", build)

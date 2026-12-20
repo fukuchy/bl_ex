@@ -31,6 +31,12 @@ cdef enum:
     SCALAR_MY_HAND = 38
     SCALAR_PASSED = 39
     SCALAR_FIRST_PLAYER = 40
+    PLANE_ORACLE_HAND = 20
+    PLANE_ORACLE_DECK = 21
+    PLANE_ORACLE_POSITION = 22
+    PLANE_ORACLE_MINE = 23
+    NUM_ORACLE_PLANES = 4
+    SCALAR_VISIBLE = 41
     HAND_SIZE = 7
     INITIAL_DECK = 46
     MAX_MOVES = 541
@@ -42,6 +48,9 @@ CONSTANTS = {
     "SCALAR_OPP_CLAIMED": SCALAR_OPP_CLAIMED, "SCALAR_MY_FIRST": SCALAR_MY_FIRST,
     "SCALAR_OPP_FIRST": SCALAR_OPP_FIRST, "SCALAR_DECK": SCALAR_DECK, "SCALAR_OPP_HAND": SCALAR_OPP_HAND,
     "SCALAR_MY_HAND": SCALAR_MY_HAND, "SCALAR_PASSED": SCALAR_PASSED, "SCALAR_FIRST_PLAYER": SCALAR_FIRST_PLAYER,
+    "PLANE_ORACLE_HAND": PLANE_ORACLE_HAND, "PLANE_ORACLE_DECK": PLANE_ORACLE_DECK,
+    "PLANE_ORACLE_POSITION": PLANE_ORACLE_POSITION, "PLANE_ORACLE_MINE": PLANE_ORACLE_MINE,
+    "NUM_ORACLE_PLANES": NUM_ORACLE_PLANES, "SCALAR_VISIBLE": SCALAR_VISIBLE,
 }
 
 
@@ -91,6 +100,33 @@ def encode(obs, flag_masks=None):
     s[SCALAR_PASSED] = obs.consecutive_pass_count > 0
     s[SCALAR_FIRST_PLAYER] = int(obs.first_player) == me
     return planes.reshape(NUM_PLANES, 6, 10), scalars
+
+
+def encode_oracle(state, player, revealed, double visible, planes, scalars):
+    """features.encode_oracle と同じ (encode の入力に, oracle guiding の公開カードの入力を足す)"""
+    cdef unsigned long long rev = int(revealed)
+    cdef int k, n, card
+    cdef const signed char[::1] deck
+    out = np.zeros((NUM_PLANES + NUM_ORACLE_PLANES, NUM_CARDS), dtype=np.float32)
+    cdef float[:, ::1] o = out
+    out[:NUM_PLANES] = np.asarray(planes, dtype=np.float32).reshape(NUM_PLANES, NUM_CARDS)
+    if rev:
+        _fill(o, PLANE_ORACLE_HAND, int(state.get_hand(1 - int(player))) & rev)
+        cards = state.get_deck()
+        n = len(cards)
+        if n > 0:
+            deck = cards
+            for k in range(n):
+                card = deck[k]
+                if (rev >> card) & 1:
+                    o[PLANE_ORACLE_DECK, card] = 1.0
+                    o[PLANE_ORACLE_POSITION, card] = <float>(1.0 - <double>k / INITIAL_DECK)
+                    if k % 2 == 0:
+                        o[PLANE_ORACLE_MINE, card] = 1.0
+    extra = np.empty(NUM_SCALARS + 1, dtype=np.float32)
+    extra[:NUM_SCALARS] = scalars
+    extra[SCALAR_VISIBLE] = visible
+    return out.reshape(NUM_PLANES + NUM_ORACLE_PLANES, 6, 10), extra
 
 
 # ---------------------------------------------------------------------------

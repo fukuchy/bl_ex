@@ -17,6 +17,19 @@
         39      直前の手がパスだったか
         40      自分が先手か
 
+oracle guiding (az14) の入力 (ネットワークが oracle=True のときだけ, planes / scalars の後ろに足す):
+    1局の始めにカードごとに「公開」を決め, 公開されたカードの場所は両方のプレイヤーが知っているものとする.
+    公開されていて, 手番のプレイヤーから見えないカードを, カードごとの符号 (oracle_codes, int8) で表す:
+        0: 公開されていない (または見えているカード), 1: 相手の手札にある, 2 + k: 山札の上から k 枚目 (k = 0 が次に引かれる)
+    符号から作る面 (oracle_planes):
+        20      公開されていて, 相手の手札にある
+        21      公開されていて, 山札にある
+        22      山札にある公開カードの位置: 1 - k / 46 (次に引かれるカードほど大きい)
+        23      山札にある公開カードの k が偶数 (パスがなければ, 手番のプレイヤーが引く)
+    scalars:
+        41      見える割合 v (カードを公開する確率)
+    公開が無ければ足した値は全て 0 になる. oracle=True のネットワークに 20 面の入力を渡すと, 0 を足して使う
+
 出力 (方策) の行動の番号は PyBL の着手の値をそのまま使う:
     カード * 9 + フラッグ (0〜539), パス = 540. 行動の数は NUM_ACTIONS (541)
 
@@ -56,6 +69,16 @@ SCALAR_MY_HAND = SCALAR_OPP_HAND + 1
 SCALAR_PASSED = SCALAR_MY_HAND + 1
 SCALAR_FIRST_PLAYER = SCALAR_PASSED + 1
 NUM_SCALARS = SCALAR_FIRST_PLAYER + 1           # 41
+
+PLANE_ORACLE_HAND = NUM_PLANES                  # 20
+PLANE_ORACLE_DECK = PLANE_ORACLE_HAND + 1       # 21
+PLANE_ORACLE_POSITION = PLANE_ORACLE_DECK + 1   # 22
+PLANE_ORACLE_MINE = PLANE_ORACLE_POSITION + 1   # 23
+NUM_ORACLE_PLANES = 4
+SCALAR_VISIBLE = NUM_SCALARS                    # 41
+NUM_ORACLE_SCALARS = 1
+ORACLE_HAND = 1                                 # oracle_codes: 相手の手札にある
+ORACLE_DECK = 2                                 # oracle_codes: 山札の上から k 枚目なら ORACLE_DECK + k
 
 HAND_SIZE = pybl.HAND_SIZE
 _INITIAL_DECK = NUM_CARDS - 2 * pybl.HAND_SIZE
@@ -130,6 +153,88 @@ def encode(obs: pybl.Observation, flag_masks: list | None = None) -> tuple:
     return _encode_py(obs, flag_masks)
 
 
+def random_revealed(visible: float, rng) -> int:
+    """カードを1枚ずつ確率 visible で公開し, 公開したカードのビットマスクを返す (rng は random.Random)"""
+    if visible <= 0:
+        return 0
+    return sum(1 << c for c in range(NUM_CARDS) if rng.random() < visible)
+
+
+def oracle_codes(state: pybl.GameState, player, revealed: int) -> np.ndarray:
+    """本当の局面 state で, 公開されたカード revealed (ビットマスク) のうち player から見えないものの符号 ((60,) の int8)"""
+    codes = np.zeros(NUM_CARDS, dtype=np.int8)
+    if not revealed:
+        return codes
+    hand = int(state.get_hand(pybl.to_opponent(player))) & revealed
+    if hand:
+        codes[_cards(hand)] = ORACLE_HAND
+    deck = state.get_deck()
+    if len(deck):
+        k = np.flatnonzero((np.uint64(revealed) >> deck.astype(np.uint64)) & np.uint64(1))
+        codes[deck[k]] = ORACLE_DECK + k
+    return codes
+
+
+def oracle_planes(codes: np.ndarray) -> np.ndarray:
+    """符号 (..., 60) から, 足す面 (..., NUM_ORACLE_PLANES, 6, 10) の float32 を作る"""
+    codes = np.asarray(codes)
+    in_deck = codes >= ORACLE_DECK
+    k = codes.astype(np.float64) - ORACLE_DECK
+    planes = np.stack([codes == ORACLE_HAND, in_deck, np.where(in_deck, 1.0 - k / _INITIAL_DECK, 0.0),
+                       in_deck & (np.mod(k, 2) == 0)], axis=-2).astype(np.float32)
+    return planes.reshape(*codes.shape[:-1], NUM_ORACLE_PLANES, *PLANE_SHAPE)
+
+
+def add_oracle(planes: np.ndarray, scalars: np.ndarray, codes: np.ndarray | None, visible: float) -> tuple:
+    """encode の (planes, scalars) に oracle の入力を足す (codes が None なら公開なし)"""
+    extra = (np.zeros((NUM_ORACLE_PLANES, *PLANE_SHAPE), dtype=np.float32) if codes is None
+             else oracle_planes(codes))
+    return (np.concatenate([planes.astype(np.float32, copy=False), extra]),
+            np.concatenate([scalars, np.array([visible], dtype=np.float32)]))
+
+
+_DECK_POSITION = [1.0 - k / _INITIAL_DECK for k in range(_INITIAL_DECK)]
+
+
+def _encode_oracle_py(state: pybl.GameState, player, revealed: int, visible: float, planes: np.ndarray,
+                      scalars: np.ndarray) -> tuple:
+    """encode_oracle の Python 版"""
+    out = np.zeros((NUM_PLANES + NUM_ORACLE_PLANES, NUM_CARDS), dtype=np.float32)
+    out[:NUM_PLANES] = planes.reshape(NUM_PLANES, NUM_CARDS)
+    if revealed:
+        hand = int(state.get_hand(pybl.to_opponent(player))) & revealed
+        while hand:
+            low = hand & -hand
+            out[PLANE_ORACLE_HAND, low.bit_length() - 1] = 1.0
+            hand ^= low
+        for k, card in enumerate(state.get_deck().tolist()):
+            if revealed >> card & 1:
+                out[PLANE_ORACLE_DECK, card] = 1.0
+                out[PLANE_ORACLE_POSITION, card] = _DECK_POSITION[k]
+                if not k & 1:
+                    out[PLANE_ORACLE_MINE, card] = 1.0
+    extra = np.empty(NUM_SCALARS + NUM_ORACLE_SCALARS, dtype=np.float32)
+    extra[:NUM_SCALARS] = scalars
+    extra[SCALAR_VISIBLE] = visible
+    return out.reshape(NUM_PLANES + NUM_ORACLE_PLANES, *PLANE_SHAPE), extra
+
+
+def encode_oracle(state: pybl.GameState, player, revealed: int, visible: float, planes: np.ndarray,
+                  scalars: np.ndarray) -> tuple:
+    """add_oracle(planes, scalars, oracle_codes(state, player, revealed), visible) と同じ入力を速く作る
+    (探索の葉ごとに呼ぶので, numpy の小さな演算を重ねずに直接書き込む. Cython 版があれば使う)"""
+    if _fast is not None and hasattr(_fast, "encode_oracle"):
+        return _fast.encode_oracle(state, player, revealed, visible, planes, scalars)
+    return _encode_oracle_py(state, player, revealed, visible, planes, scalars)
+
+
+def pad_oracle(planes: np.ndarray, scalars: np.ndarray) -> tuple:
+    """バッチの入力 (B, 20, 6, 10), (B, 41) に, 公開なしの oracle の入力 (0) を足す"""
+    b = len(planes)
+    return (np.concatenate([planes, np.zeros((b, NUM_ORACLE_PLANES, *PLANE_SHAPE), dtype=planes.dtype)], 1),
+            np.concatenate([scalars, np.zeros((b, NUM_ORACLE_SCALARS), dtype=scalars.dtype)], 1))
+
+
 def legal_mask(obs: pybl.Observation) -> np.ndarray:
     """合法手のマスク ((NUM_ACTIONS,) の bool). 手番でない場合や終局後は全て False"""
     mask = np.zeros(NUM_ACTIONS, dtype=bool)
@@ -159,10 +264,11 @@ class Symmetry:
             for flag in range(NUM_FLAGS):
                 self.action_map[card * NUM_FLAGS + flag] = self.card_map[card] * NUM_FLAGS + self.flag_map[flag]
         self.action_map[PASS_ACTION] = PASS_ACTION
-        channel_map = np.arange(NUM_PLANES)
+        # oracle の入力 (面 20〜23, scalar 41) はカードの並べ替えだけで, チャンネルは変わらない
+        channel_map = np.arange(NUM_PLANES + NUM_ORACLE_PLANES)
         channel_map[PLANE_MY_FLAG:PLANE_MY_FLAG + NUM_FLAGS] = PLANE_MY_FLAG + self.flag_map
         channel_map[PLANE_OPP_FLAG:PLANE_OPP_FLAG + NUM_FLAGS] = PLANE_OPP_FLAG + self.flag_map
-        scalar_map = np.arange(NUM_SCALARS)
+        scalar_map = np.arange(NUM_SCALARS + NUM_ORACLE_SCALARS)
         for start in (SCALAR_MY_CLAIMED, SCALAR_OPP_CLAIMED, SCALAR_MY_FIRST, SCALAR_OPP_FIRST):
             scalar_map[start:start + NUM_FLAGS] = start + self.flag_map
 
@@ -173,15 +279,19 @@ class Symmetry:
         self._scalar_inv = np.argsort(scalar_map)
 
     def planes(self, planes: np.ndarray) -> np.ndarray:
-        """(..., NUM_PLANES, 6, 10) の入力を変換する"""
-        lead = planes.shape[:-3]
-        flat = planes.reshape(*lead, NUM_PLANES, NUM_CARDS)
-        flat = np.take(np.take(flat, self._channel_inv, axis=-2), self._card_inv, axis=-1)
-        return flat.reshape(*lead, NUM_PLANES, *PLANE_SHAPE)
+        """(..., NUM_PLANES, 6, 10) の入力を変換する (oracle の面を足した (..., 24, 6, 10) でもよい)"""
+        lead, c = planes.shape[:-3], planes.shape[-3]
+        flat = planes.reshape(*lead, c, NUM_CARDS)
+        flat = np.take(np.take(flat, self._channel_inv[:c], axis=-2), self._card_inv, axis=-1)
+        return flat.reshape(*lead, c, *PLANE_SHAPE)
 
     def scalars(self, scalars: np.ndarray) -> np.ndarray:
-        """(..., NUM_SCALARS) の入力を変換する"""
-        return np.take(scalars, self._scalar_inv, axis=-1)
+        """(..., NUM_SCALARS) の入力を変換する (oracle の値を足した (..., 42) でもよい)"""
+        return np.take(scalars, self._scalar_inv[:scalars.shape[-1]], axis=-1)
+
+    def cards(self, values: np.ndarray) -> np.ndarray:
+        """カードごとの値 (..., 60) (oracle_codes など) を変換する"""
+        return np.take(values, self._card_inv, axis=-1)
 
     def policy(self, policy: np.ndarray) -> np.ndarray:
         """(..., NUM_ACTIONS) の方策 (または合法手のマスク) を変換する"""
@@ -222,9 +332,9 @@ def symmetry_tables() -> dict:
     """全ての対称変換の逆写像の表 (学習中に GPU 上でまとめて変換するために使う).
 
     返り値の各配列は (1440, 長さ) で, 変換後の配列は new[..., j] = old[..., table[s, j]] で求められる.
-        "channel": (1440, NUM_PLANES)   planes のチャンネル
+        "channel": (1440, NUM_PLANES + NUM_ORACLE_PLANES)   planes のチャンネル (oracle の面を含まなければ先頭だけ使う)
         "card":    (1440, NUM_CARDS)    planes のカード (色 * 10 + 数字 - 1)
-        "scalar":  (1440, NUM_SCALARS)  scalars
+        "scalar":  (1440, NUM_SCALARS + NUM_ORACLE_SCALARS)  scalars (同上)
         "action":  (1440, NUM_ACTIONS)  方策と合法手のマスク
     """
     syms = all_symmetries()

@@ -72,7 +72,7 @@ def _export_module(model):
             super().__init__()
             self.net = net
             d = net.card_embed.out_features
-            loc = F.NUM_PLANES
+            loc = self.num_planes = net.num_planes       # oracle=True なら 24
             w = net.card_embed.weight
             self.card_loc = nn.Parameter(w[:, :loc].detach().clone(), requires_grad=False)
             self.register_buffer("card_const", (net.card_identity @ w[:, loc:].T + net.card_embed.bias).detach())
@@ -91,11 +91,11 @@ def _export_module(model):
 
         def forward(self, planes, scalars):
             net = self.net
-            location = planes.reshape(-1, F.NUM_PLANES, F.NUM_CARDS).transpose(1, 2)        # (B, 60, 20)
+            location = planes.reshape(-1, self.num_planes, F.NUM_CARDS).transpose(1, 2)     # (B, 60, 20 or 24)
             card = location @ self.card_loc.T + self.card_const                              # (B, 60, d)
             flag_scalars = scalars[:, :F.SCALAR_DECK].reshape(-1, 4, F.NUM_FLAGS).transpose(1, 2)   # (B, 9, 4)
             counts = torch.stack([location[:, :, F.PLANE_MY_FLAG:F.PLANE_OPP_FLAG].sum(1),
-                                  location[:, :, F.PLANE_OPP_FLAG:].sum(1)], 2) / 3.0         # (B, 9, 2)
+                                  location[:, :, F.PLANE_OPP_FLAG:F.NUM_PLANES].sum(1)], 2) / 3.0   # (B, 9, 2)
             flag = flag_scalars @ self.flag_scalar_w.T + counts @ self.flag_count_w.T + self.flag_const
             glob = net.global_embed(scalars[:, F.SCALAR_DECK:]).unsqueeze(1)                  # (B, 1, d)
             h = torch.cat([card, flag, glob], 1)
@@ -134,6 +134,14 @@ def _export_module(model):
     return Cast(inner, torch.float32).eval()
 
 
+def input_shapes(model) -> dict:
+    """エンジンの入力の形 (バッチを除く). oracle=True のネットワークは oracle の入力を含む"""
+    oracle = bool(getattr(model, "config", {}).get("oracle"))       # az.model.input_sizes と同じ (torch を読まない)
+    planes = F.NUM_PLANES + (F.NUM_ORACLE_PLANES if oracle else 0)
+    scalars = F.NUM_SCALARS + (F.NUM_ORACLE_SCALARS if oracle else 0)
+    return {"planes": (planes, *F.PLANE_SHAPE), "scalars": (scalars,)}
+
+
 def export_onnx(model, half: bool = False, device="cpu") -> bytes:
     """ネットワークを ONNX (バッチの大きさは可変) に書き出して, その内容を返す.
     入出力はどちらも fp32. half なら中の計算 (重みを含む) を fp16 にする (device で書き出す. CPU では fp16 の計算が
@@ -148,8 +156,9 @@ def export_onnx(model, half: bool = False, device="cpu") -> bytes:
         module.inner.half()
         module.dtype = torch.float16
     module = module.to(device)
-    planes = torch.zeros(2, F.NUM_PLANES, *F.PLANE_SHAPE, device=device)
-    scalars = torch.zeros(2, F.NUM_SCALARS, device=device)
+    shapes = input_shapes(model)
+    planes = torch.zeros(2, *shapes["planes"], device=device)
+    scalars = torch.zeros(2, *shapes["scalars"], device=device)
     extra = {"dynamo": False} if "dynamo" in inspect.signature(torch.onnx.export).parameters else {}
     buffer = io.BytesIO()
     with torch.no_grad():
@@ -191,8 +200,9 @@ def _logger():
     return _LOGGER
 
 
-def build_engine(onnx: bytes, log=print) -> bytes:
-    """ONNX から fp16 の TensorRT のエンジンを作り, その内容 (保存できるバイト列) を返す"""
+def build_engine(onnx: bytes, log=print, shapes: dict | None = None) -> bytes:
+    """ONNX から fp16 の TensorRT のエンジンを作り, その内容 (保存できるバイト列) を返す.
+    shapes: 入力の形 (バッチを除く. input_shapes). 省略時は oracle の入力が無いネットワークの形"""
     import tensorrt as trt
     logger = _logger()
     builder = trt.Builder(logger)
@@ -209,7 +219,7 @@ def build_engine(onnx: bytes, log=print) -> bytes:
     if hasattr(trt.BuilderFlag, "FP16"):    # 古い TensorRT (型を ONNX の通りに使う方式だけになる前) では fp16 を許す
         config.set_flag(trt.BuilderFlag.FP16)
     profile = builder.create_optimization_profile()
-    shapes = {"planes": (F.NUM_PLANES, *F.PLANE_SHAPE), "scalars": (F.NUM_SCALARS,)}
+    shapes = shapes or {"planes": (F.NUM_PLANES, *F.PLANE_SHAPE), "scalars": (F.NUM_SCALARS,)}
     for name, shape in shapes.items():
         profile.set_shape(name, (1, *shape), (OPT_BATCH, *shape), (MAX_BATCH, *shape))
     config.add_optimization_profile(profile)
@@ -261,7 +271,7 @@ def load_or_build_engine(model, device, cache: Path | None = None, log=None) -> 
             if path.exists():       # ロックを取る直前に他のプロセスが作り終えた
                 continue
             log(f"TensorRT のエンジンを作っています (初回だけ. 鍵 {key}) ...")
-            engine = build_engine(export_onnx(model, half=True, device=device), log)
+            engine = build_engine(export_onnx(model, half=True, device=device), log, shapes=input_shapes(model))
             temp = path.with_suffix(f".tmp{os.getpid()}")
             temp.write_bytes(engine)
             os.replace(temp, path)

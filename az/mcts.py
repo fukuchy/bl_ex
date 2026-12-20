@@ -91,6 +91,8 @@ class NetworkEvaluator:
         if precision not in PRECISIONS:
             raise ValueError(f"precision must be one of {PRECISIONS}: {precision!r}")
         self.precision = precision
+        from az.model import input_sizes
+        self.num_planes, _ = input_sizes(model)      # oracle=True のネットワークは 24 面
         if precision == "trt":
             from az.trt import TrtRunner
             self.model, self.runner = None, TrtRunner(model, self.device)
@@ -103,6 +105,11 @@ class NetworkEvaluator:
         self.dtype = torch.float16 if precision == "fp16" else torch.float32
 
     def __call__(self, planes: np.ndarray, scalars: np.ndarray) -> tuple:
+        if planes.shape[1] < self.num_planes:       # oracle=True のネットワークに公開なしの入力を渡す
+            planes, scalars = F.pad_oracle(planes, scalars)
+        elif planes.shape[1] > self.num_planes:
+            raise ValueError(f"このネットワークの入力は {self.num_planes} 面ですが, {planes.shape[1]} 面の入力が"
+                             "渡されました (公開カードの入力には oracle=True のネットワークが必要. az.model.with_oracle)")
         if self.runner is not None:
             return self.runner(planes, scalars)
         torch = self.torch
@@ -142,13 +149,31 @@ class SearchResult:
         return int(self.moves[rng.choices(range(len(self.moves)), weights=weights)[0]])
 
 
-def _equivalence_classes(obs: pybl.Observation, use_representatives: bool) -> dict:
-    """ルートの代表の手 -> それと同等な合法手のリスト"""
+def _color_representatives_revealed(obs: pybl.Observation, codes: np.ndarray) -> list:
+    """公開カードがあるときの各色の代表の色. 見えないカードの所在を, 公開カードの符号 (場所) で細かく分けてから比べる"""
+    from agent_ismcts import _card_locations
+    locations = _card_locations(obs)
+    for card in np.flatnonzero(codes):
+        locations[int(card)] = ("oracle", int(codes[card]))
+    pattern_to_color, representatives = {}, []
+    for color in range(pybl.NUM_COLORS):
+        pattern = tuple(locations[int(pybl.make_card(color, rank))] for rank in range(1, pybl.NUM_RANKS + 1))
+        representatives.append(pattern_to_color.setdefault(pattern, color))
+    return representatives
+
+
+def _equivalence_classes(obs: pybl.Observation, use_representatives: bool, codes: np.ndarray | None = None) -> dict:
+    """ルートの代表の手 -> それと同等な合法手のリスト. codes: 公開カードの符号 (oracle guiding. 公開カードの場所が
+    色ごとに違えば, その色どうしは同等でない)"""
     legal = obs.get_legal_moves().tolist()
     if not use_representatives:
         return {m: [m] for m in legal}
     from agent_ismcts import _color_representatives, _flag_representatives
-    flag_rep, color_rep = _flag_representatives(obs), _color_representatives(obs)
+    flag_rep = _flag_representatives(obs)
+    if codes is not None and codes.any():
+        color_rep = _color_representatives_revealed(obs, codes)
+    else:
+        color_rep = _color_representatives(obs)
     classes = {}
     for move in legal:
         rep = move
@@ -186,10 +211,23 @@ def run_steps(steps, evaluator):
         return stop.value
 
 
+@dataclass
+class Reveal:
+    """oracle guiding (az14) の公開カード. 公開されたカードの場所は両方のプレイヤーが知っているものとして探索する:
+    シミュレーションごとに公開されていないカードだけを配り直し, ネットワークの入力に公開カードの面を足す"""
+    state: object           # 本当の局面 (pybl.GameState. 探索の間は変えない)
+    revealed: int           # 公開されたカードのビットマスク
+    visible: float          # 見える割合 v (ネットワークの入力)
+
+    def encode(self, state, player, planes: np.ndarray, scalars: np.ndarray) -> tuple:
+        """局面 state の player の入力 (planes, scalars) に, 公開カードの入力を足す"""
+        return F.encode_oracle(state, player, self.revealed, self.visible, planes, scalars)
+
+
 def search(obs: pybl.Observation, evaluator, num_simulations: int = 200, c_puct: float = 1.5,
            batch_size: int = 16, fpu: float = 0.0, fpu_reduction: float | None = None, dirichlet_alpha: float = 0.0,
            dirichlet_epsilon: float = 0.25, use_representatives: bool = True, sample_world=None,
-           opponent: str = "tree", rng: random.Random | None = None) -> SearchResult:
+           opponent: str = "tree", rng: random.Random | None = None, reveal: Reveal | None = None) -> SearchResult:
     """obs (手番のプレイヤーの観測) から ISMCTS で探索し, ルートの統計を返す.
 
     evaluator: (planes, scalars) をまとめて受け取り (方策のロジット, 価値) を返す関数 (NetworkEvaluator など)
@@ -198,13 +236,13 @@ def search(obs: pybl.Observation, evaluator, num_simulations: int = 200, c_puct:
     return run_steps(search_steps(obs, num_simulations=num_simulations, c_puct=c_puct, batch_size=batch_size, fpu=fpu,
                                   fpu_reduction=fpu_reduction, dirichlet_alpha=dirichlet_alpha,
                                   dirichlet_epsilon=dirichlet_epsilon, use_representatives=use_representatives,
-                                  sample_world=sample_world, opponent=opponent, rng=rng), evaluator)
+                                  sample_world=sample_world, opponent=opponent, rng=rng, reveal=reveal), evaluator)
 
 
 def search_steps(obs: pybl.Observation, num_simulations: int = 200, c_puct: float = 1.5, batch_size: int = 16,
                  fpu: float = 0.0, fpu_reduction: float | None = None, dirichlet_alpha: float = 0.0,
                  dirichlet_epsilon: float = 0.25, use_representatives: bool = True, sample_world=None,
-                 opponent: str = "tree", rng: random.Random | None = None):
+                 opponent: str = "tree", rng: random.Random | None = None, reveal: Reveal | None = None):
     """search と同じ探索を, ネットワークの評価を外に任せるジェネレータとして行う.
 
     評価してほしい局面を (planes (B, ...), scalars (B, ...)) として yield し, (方策のロジット (B, 541), 価値 (B,)) を
@@ -222,17 +260,29 @@ def search_steps(obs: pybl.Observation, num_simulations: int = 200, c_puct: floa
                   (determinization). 診断用に, 本当の相手の手札を使う局面などを渡せる (revealed_world_sampler)
     opponent: 相手の手番の手の選び方. tree なら PUCT, policy なら そのシミュレーションの局面でのネットワークの方策から抽選
     rng: 乱数 (determinization, ノイズ, opponent=policy の相手の手の抽選)
+    reveal: oracle guiding の公開カード (Reveal). 指定すると, 本当の局面から公開されていないカードだけを配り直し
+            (sample_world は使わない), ネットワークの入力に公開カードの面を足す
     """
     if opponent not in ("tree", "policy"):
         raise ValueError(f"opponent must be 'tree' or 'policy': {opponent}")
     rng = rng or random.Random()
     me = obs.player
-    classes = _equivalence_classes(obs, use_representatives)
+    root_codes = None if reveal is None else F.oracle_codes(reveal.state, me, reveal.revealed)
+    classes = _equivalence_classes(obs, use_representatives, root_codes)
     root_moves = list(classes)
     root = Node(None, pybl.to_opponent(me), None)
 
+    def encode(work, masks):
+        """シミュレーションの局面 work の, 手番のプレイヤーの入力"""
+        planes, scalars = F.encode(work.observe(work.side_to_move), masks)
+        if reveal is not None:
+            planes, scalars = reveal.encode(work, work.side_to_move, planes, scalars)
+        return planes, scalars
+
     # ルートの事前確率 (代表の手には, 同等な手の確率の合計を割り当てる)
     planes, scalars = F.encode(obs)
+    if reveal is not None:
+        planes, scalars = F.add_oracle(planes, scalars, root_codes, reveal.visible)
     logits, values = yield planes[None], scalars[None]
     legal = obs.get_legal_moves()
     probs = dict(zip(legal.tolist(), _softmax(logits[0][legal])))
@@ -244,7 +294,12 @@ def search_steps(obs: pybl.Observation, num_simulations: int = 200, c_puct: floa
     root_priors = np.ascontiguousarray(root_prior, dtype=np.float64)
     root_value = float(values[0])
 
-    if sample_world is None:
+    if reveal is not None:
+        def sample_world(rng):
+            work = reveal.state.copy()
+            work.determinize(me, seed=rng.getrandbits(64), fixed=reveal.revealed)
+            return work
+    elif sample_world is None:
         base = obs.sample_state(seed=rng.getrandbits(64))
 
         def sample_world(rng):
@@ -253,7 +308,7 @@ def search_steps(obs: pybl.Observation, num_simulations: int = 200, c_puct: floa
             return work
     root_masks = F.flag_card_masks(obs)      # フラッグに置かれたカード (determinization で変わらない)
     if opponent == "policy":
-        yield from _simulate_policy_opponent(root, me, root_moves, root_priors, root_masks, sample_world,
+        yield from _simulate_policy_opponent(root, me, root_moves, root_priors, root_masks, sample_world, encode,
                                              num_simulations, batch_size, c_puct, fpu, fpu_reduction, rng)
         return _make_result(classes, root_moves, root, root_value, net_prior)
     done = 0
@@ -273,9 +328,7 @@ def search_steps(obs: pybl.Observation, num_simulations: int = 200, c_puct: floa
                     if node.visits > 1:     # 同じバッチの別のシミュレーションが評価待ちにしたノード
                         _backup(path, lambda p: 0.0, virtual=True)
                         break
-                    o = work.observe(work.side_to_move)
-                    planes, scalars = F.encode(o, masks)
-                    inputs.append((planes, scalars))
+                    inputs.append(encode(work, masks))
                     pending.append((node, path, work.side_to_move))
                     break
                 move = _select(node, root, root_moves, root_priors, work, c_puct, fpu, fpu_reduction)
@@ -341,7 +394,7 @@ def _descend(sim: list, move: int) -> None:
     sim[1] = child
 
 
-def _advance_policy_opponent(sim: list, root, me, root_moves, root_priors, c_puct, fpu, fpu_reduction):
+def _advance_policy_opponent(sim: list, root, me, root_moves, root_priors, c_puct, fpu, fpu_reduction, encode):
     """opponent=policy のシミュレーションを, ネットワークの評価が必要になるか終わるまで進める.
     返り値: None (終わった), ("leaf", 入力) (新しいノードの評価), ("opponent", 入力) (相手の手を選ぶための評価)"""
     while True:
@@ -353,19 +406,19 @@ def _advance_policy_opponent(sim: list, root, me, root_moves, root_priors, c_puc
             if node.visits > 1:         # 同じバッチの別のシミュレーションが評価待ちにしたノード
                 _backup(path, lambda p: 0.0, virtual=True)
                 return None
-            return "leaf", F.encode(work.observe(work.side_to_move), masks)
+            return "leaf", encode(work, masks)
         if work.side_to_move != me:
             legal = work.get_legal_moves()
             if len(legal) > 1:
-                return "opponent", F.encode(work.observe(work.side_to_move), masks)
+                return "opponent", encode(work, masks)
             move = int(legal[0])
         else:
             move = _select(node, root, root_moves, root_priors, work, c_puct, fpu, fpu_reduction)
         _descend(sim, move)
 
 
-def _simulate_policy_opponent(root, me, root_moves, root_priors, root_masks, sample_world, num_simulations: int,
-                              batch_size: int, c_puct: float, fpu: float, fpu_reduction, rng: random.Random):
+def _simulate_policy_opponent(root, me, root_moves, root_priors, root_masks, sample_world, encode,
+                              num_simulations: int, batch_size: int, c_puct: float, fpu: float, fpu_reduction, rng: random.Random):
     """opponent=policy のシミュレーションを num_simulations 回行う (評価の要求を yield するジェネレータ).
     同時に進めるシミュレーションは batch_size 個まで. 1 回のシミュレーションで評価を何度も待つことがある"""
     done = 0
@@ -376,7 +429,8 @@ def _simulate_policy_opponent(root, me, root_moves, root_priors, root_masks, sam
             active.append([sample_world(rng), root, [], list(root_masks)])
         requests, inputs = [], []
         for sim in active:
-            request = _advance_policy_opponent(sim, root, me, root_moves, root_priors, c_puct, fpu, fpu_reduction)
+            request = _advance_policy_opponent(sim, root, me, root_moves, root_priors, c_puct, fpu, fpu_reduction,
+                                               encode)
             if request is not None:
                 requests.append((sim, request[0]))
                 inputs.append(request[1])

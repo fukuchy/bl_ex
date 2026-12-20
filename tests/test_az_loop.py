@@ -74,3 +74,29 @@ def test_loop_with_fpu_auto(tmp_path, monkeypatch):
         agree, used = float(row["prior_agree"]), float(row["fpu_reduction"])
         expected = loop.adjust_fpu_reduction(used, agree, 0.5, 0.0, 0.1, 0.0, 0.4)
         assert float(nxt["fpu_reduction"] if nxt else state["fpu_reduction"]) == pytest.approx(expected)
+
+
+def test_loop_with_oracle_schedule(tmp_path, monkeypatch):
+    """--oracle-schedule: 最初のネットワークに oracle の入力を足し, 世代ごとに見える割合を下げ, ゲーティングは行わない"""
+    import math
+    import numpy as np
+    from az.model import load_checkpoint
+    init = tmp_path / "init.pt"
+    torch.manual_seed(0)
+    save_checkpoint(init, TokenNet(d_model=16, layers=1, heads=2))
+    run = tmp_path / "run"
+    argv = ["loop", "--run", str(run), "--init", str(init), "--iterations", "3", "--games", "2", "--epochs", "1",
+            "--gate-threshold", "0.55", "--eval-agents", "-j", "1", "--device", "cpu", "--selfplay-device", "cpu",
+            "--num-simulations", "8", "--batch-size", "4", "--oracle-schedule", "log", "--oracle-generations", "3"]
+    monkeypatch.setattr(sys, "argv", argv)
+    loop.main()
+    with open(run / "log.csv", newline="", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    assert [float(r["oracle_visible"]) for r in rows] == pytest.approx([1.0, 1 - math.log(2) / math.log(3), 0.0])
+    assert float(rows[0]["revealed"]) > 0 and float(rows[2]["revealed"]) == 0
+    assert all(r["gate_rate"] == "" for r in rows) and [r["best"] for r in rows] == ["1", "2", "3"]
+    for gen in range(4):
+        model, _ = load_checkpoint(run / "checkpoints" / f"gen_{gen:04d}.pt")
+        assert model.config.get("oracle")
+    with np.load(sorted((run / "data" / "gen_0001").glob("*.npz"))[0]) as data:
+        assert data["oracle"].shape[1] == 60 and (data["oracle"] != 0).any() and np.all(data["visible"] == 1.0)

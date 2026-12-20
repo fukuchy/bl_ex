@@ -318,6 +318,8 @@ def train_and_evaluate(train: dict, test: dict, *, init=None, d_model=256, layer
 
     tr, te = tensors(train), tensors(test)
     tables = {key: torch.as_tensor(v, dtype=torch.long, device=device) for key, v in F.symmetry_tables().items()}
+    tables["channel"] = tables["channel"][:, :F.NUM_PLANES]         # oracle の入力は使わない
+    tables["scalar"] = tables["scalar"][:, :F.NUM_SCALARS]
     num_sym = len(tables["card"])
 
     def forward(planes, scalars, prior, ages):

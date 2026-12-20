@@ -4,6 +4,12 @@
 最終的な勝敗 z (values, その局面の手番のプレイヤーから見た値) を記録する (選択の余地が無い局面は記録しない).
 相手の本当の手札 (opp_hand, カードごとの 0/1) も記録する (補助の出力の学習の正解. 入力には使わない).
 
+oracle guiding (az14, oracle_visible > 0 のとき):
+    1局の始めにカードを1枚ずつ確率 oracle_visible で公開する (features.random_revealed). 公開されたカードの場所は
+    両方のプレイヤーが知っているものとして探索する (mcts.Reveal). 局面ごとに公開カードの符号 (oracle, (60,) の int8.
+    features.oracle_codes) と見える割合 (visible) も記録し, 学習ではそれを入力に足す (oracle=True のネットワーク).
+    oracle_visible = 0 なら今までと同じ (符号は全て 0)
+
 探索の多様性のため:
     - ルートの事前確率にディリクレノイズを混ぜる (dirichlet_alpha, dirichlet_epsilon)
     - 最初の temperature_moves 手は, 訪問回数に比例した確率で手を選ぶ (それ以降は訪問回数が最大の手)
@@ -51,6 +57,7 @@ DEFAULT_CONFIG = {
     "temperature_moves": 16,
     "full_search_prob": 1.0,        # Playout cap randomization: num_simulations 回の探索を行い記録する手の割合 (1 なら全ての手)
     "fast_simulations": 100,        # Playout cap randomization: 記録しない手の探索の回数
+    "oracle_visible": 0.0,          # oracle guiding: カードを公開する確率 (0 なら公開しない)
 }
 
 CONFIG_HELP = {
@@ -64,6 +71,8 @@ CONFIG_HELP = {
     "temperature_moves": "訪問回数に比例した確率で手を選ぶ手数",
     "full_search_prob": "Playout cap randomization: num_simulations 回で探索して記録する手の割合 (1 なら全ての手. KataGo は 0.25)",
     "fast_simulations": "Playout cap randomization: 記録しない手の探索の回数 (ディリクレノイズなし)",
+    "oracle_visible": "oracle guiding: 1局の始めにカードを1枚ずつ公開する確率 (0 なら公開しない. az.loop では "
+                      "--oracle-schedule で世代ごとに決める)",
 }
 
 
@@ -99,8 +108,11 @@ def selfplay_game_steps(game_index: int, seed: int, config: dict):
     from az import mcts
     rng = random.Random(seed)
     state = pybl.GameState(seed=rng.getrandbits(64))
+    visible = float(config.get("oracle_visible", 0.0))
+    revealed = F.random_revealed(visible, rng)
 
     planes, scalars, masks, policies, qs, players, agrees, opp_hands = [], [], [], [], [], [], [], []
+    oracles = []
     decisions = 0
     full_prob = config.get("full_search_prob", 1.0)
     while not state.is_terminal:
@@ -112,8 +124,9 @@ def selfplay_game_steps(game_index: int, seed: int, config: dict):
             continue
         temperature = 1.0 if decisions < config["temperature_moves"] else 0.0
         decisions += 1
+        reveal = mcts.Reveal(state, revealed, visible) if visible > 0 else None
         search = dict(c_puct=config["c_puct"], batch_size=config["batch_size"], fpu=config["fpu"],
-                      fpu_reduction=config.get("fpu_reduction"), rng=rng)
+                      fpu_reduction=config.get("fpu_reduction"), rng=rng, reveal=reveal)
         if full_prob < 1.0 and rng.random() >= full_prob:
             # 記録しない手: 少ない回数・ノイズなしで探索して, 手を選ぶだけ
             result = yield from mcts.search_steps(obs, num_simulations=config["fast_simulations"],
@@ -132,6 +145,7 @@ def selfplay_game_steps(game_index: int, seed: int, config: dict):
         players.append(int(player))
         agrees.append(result.prior_agrees())
         opp_hands.append(card_flags(state.get_hand(pybl.to_opponent(player))))
+        oracles.append(F.oracle_codes(state, player, revealed))
         state.play(result.sample_move(temperature, rng))
 
     winner = state.winner
@@ -148,6 +162,8 @@ def selfplay_game_steps(game_index: int, seed: int, config: dict):
         "winner": np.full(n, int(winner), dtype=np.int8),
         "prior_agree": np.array(agrees, dtype=bool),     # 探索で選んだ手がネットワークの最善手と同じか
         "opp_hand": np.array(opp_hands, dtype=bool).reshape(n, F.NUM_CARDS),    # 相手の本当の手札
+        "oracle": np.array(oracles, dtype=np.int8).reshape(n, F.NUM_CARDS),     # 公開カードの符号
+        "visible": np.full(n, visible, dtype=np.float32),                       # 見える割合
     }
 
 
@@ -264,6 +280,8 @@ def generate(checkpoint, games: int, out, config: dict | None = None, jobs: int 
     log(f"自己対戦 {games} 局 ({jobs} プロセス × 同時 {concurrency} 局, 推論 {device}, "
         f"{config['num_simulations']} シミュレーション/手, c_puct {config['c_puct']}, "
         f"fpu_reduction {config['fpu_reduction']}) → {out}")
+    if config.get("oracle_visible", 0.0) > 0:
+        log(f"  oracle guiding: カードを1枚ずつ確率 {config['oracle_visible']:.3f} で公開する")
     if config["full_search_prob"] < 1.0:
         log(f"  Playout cap randomization: {config['full_search_prob'] * 100:g}% の手を {config['num_simulations']} 回で"
             f"探索して記録し, 残りは {config['fast_simulations']} 回 (ノイズなし) で指すだけにする")
@@ -272,12 +290,13 @@ def generate(checkpoint, games: int, out, config: dict | None = None, jobs: int 
 
     start = time.perf_counter()
     buffer, part, positions = [], 0, 0
-    agree, entropy = 0, 0.0
+    agree, entropy, revealed = 0, 0.0, 0
     for done, record in enumerate(_records(tasks, checkpoint, device, jobs, concurrency), 1):
         buffer.append(record)
         positions += len(record["values"])
         agree += int(record["prior_agree"].sum())
         entropy += float(policy_entropy(record["policy"]).sum())
+        revealed += int((record["oracle"] != 0).sum())
         if len(buffer) >= save_every or done == games:
             np.savez_compressed(out / f"part_{part:04d}.npz", **concat(buffer))
             buffer, part = [], part + 1
@@ -285,9 +304,12 @@ def generate(checkpoint, games: int, out, config: dict | None = None, jobs: int 
             log(f"  {done}/{games} 局 ({positions} 局面) [経過 {elapsed:.0f} 秒, "
                 f"残り約 {elapsed / done * (games - done):.0f} 秒]")
     stats = {"games": games, "positions": positions, "seconds": time.perf_counter() - start,
-             "prior_agree": agree / max(positions, 1), "policy_entropy": entropy / max(positions, 1)}
+             "prior_agree": agree / max(positions, 1), "policy_entropy": entropy / max(positions, 1),
+             "revealed": revealed / max(positions, 1)}
     log(f"  探索で選んだ手がネットワークの最善手と同じ割合 {stats['prior_agree'] * 100:.1f}%, "
         f"訪問回数の分布のエントロピー H(π) {stats['policy_entropy']:.3f}")
+    if config.get("oracle_visible", 0.0) > 0:
+        log(f"  公開されていて見えないカードの枚数 (局面の平均) {stats['revealed']:.2f}")
     return stats
 
 

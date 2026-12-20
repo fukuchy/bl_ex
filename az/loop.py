@@ -13,6 +13,11 @@
     5. (--fpu-auto のとき) fpu_reduction の調節: 自己対戦で「探索で選んだ手がネットワークの最善手と同じだった割合」
        (prior_agree) を測り, fpu_target ± fpu_band より大きければ fpu_reduction を fpu_step 下げ (探索を広げる),
        小さければ上げる (探索を絞る). 範囲は fpu_min〜fpu_max. 新しい値は次の世代の自己対戦・ゲーティング・評価から使う
+    oracle guiding (--oracle-schedule, az14): 世代 g の自己対戦で, 1局の始めにカードを1枚ずつ確率 v(g) で公開する
+       (公開されたカードの場所は両方のプレイヤーが知っている. selfplay.py). v(g) は oracle_generations 世代かけて 1 → 0 に
+       下げ, それ以降は 0. ネットワークは最初に az.model.with_oracle で公開カードの入力を足す (0 で初期化).
+       ゲーティングの対戦は公開なしで行うので, 自己対戦の条件と合わない. そのためゲーティングは行わない (常に更新).
+       既存のエージェントとの比較は公開なしで行う
     ゲーティングと比較の対戦の az は, 自己対戦と同じ探索の設定 (c_puct, batch_size, fpu, fpu_reduction) を使う
     eval_agents には match.py と同じ指定を書ける (例: abdeck az@checkpoint=runs/az4/checkpoints/gen_0005.pt,c_puct=1.0)
 
@@ -24,6 +29,7 @@ CPU アフィニティは match.py と同じく, 環境変数 BL_AFFINITY (ま�
 import argparse
 import csv
 import json
+import math
 import multiprocessing as mp
 import os
 import shutil
@@ -61,7 +67,7 @@ def _train(task: dict) -> dict:
     """1世代分の学習 (別のプロセスで呼ばれる). 学習したネットワークを task["out"] に保存し, 損失を返す"""
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
-    from az.model import load_checkpoint, with_hand_head
+    from az.model import load_checkpoint, with_hand_head, with_oracle
     from az.train import fit, load_dataset
     run = Path(task["run"])
     model, _ = load_checkpoint(task["init"], device="cpu")
@@ -69,6 +75,9 @@ def _train(task: dict) -> dict:
     if hand_weight > 0 and not model.config.get("hand_head"):
         _log(run, "相手の手札の補助の出力をネットワークに加える (0 で初期化. 方策と価値の出力は変わらない)")
         model = with_hand_head(model)
+    if task.get("oracle") and not model.config.get("oracle"):
+        _log(run, "oracle の入力 (公開カード) をネットワークに加える (0 で初期化. 出力は変わらない)")
+        model = with_oracle(model)
     result = fit(model, load_dataset(task["data"]), out=task["out"], epochs=task["epochs"],
                  batch_size=task["batch_size"], lr=task["lr"], weight_decay=task["weight_decay"],
                  value_weight=task["value_weight"], q_weight=task["q_weight"], hand_weight=hand_weight,
@@ -130,6 +139,31 @@ def adjust_fpu_reduction(current: float, agree: float, target: float, band: floa
     return round(min(max(current, low), high), 6)
 
 
+ORACLE_SCHEDULES = ("off", "log", "log-late", "linear")
+
+
+def oracle_visible(schedule: str, gen: int, generations: int) -> float:
+    """oracle guiding の世代 gen (1 から) の見える割合 v. generations 世代目で 0 になり, それ以降も 0.
+
+    log:      v = 1 - ln(g) / ln(G)        (最初に早く減り, 後半はほとんど見えない)
+    log-late: v = ln(G + 1 - g) / ln(G)    (前半はほとんど見え, 最後に早く減る)
+    linear:   v = (G - g) / (G - 1)
+    off:      常に 0 (公開しない)
+    """
+    if schedule not in ORACLE_SCHEDULES:
+        raise ValueError(f"schedule must be one of {ORACLE_SCHEDULES}: {schedule}")
+    if schedule == "off" or gen >= generations or generations <= 1:
+        return 0.0
+    g, n = max(gen, 1), generations
+    if schedule == "log":
+        v = 1.0 - math.log(g) / math.log(n)
+    elif schedule == "log-late":
+        v = math.log(n + 1 - g) / math.log(n)
+    else:
+        v = (n - g) / (n - 1)
+    return min(max(v, 0.0), 1.0)
+
+
 def force_best(gen: int, best: int, accepted: bool, patience: int) -> bool:
     """ゲーティングで負けても, 新しいネットワーク (世代 gen) を強制的に best にするか.
 
@@ -155,6 +189,10 @@ def main():
     parser.add_argument("--hand-weight", type=float, default=0.0,
                         help="相手の手札を予測する補助の出力の損失の重み (正なら補助の出力を加えて学習する. "
                              "探索では使わず, 表現の学習を助ける)")
+    parser.add_argument("--oracle-schedule", choices=ORACLE_SCHEDULES, default="off",
+                        help="oracle guiding: 自己対戦でカードを公開する確率 v の下げ方 (off なら公開しない)")
+    parser.add_argument("--oracle-generations", type=int, default=50,
+                        help="oracle guiding: v が 0 になる世代 (この run の世代で数える)")
     parser.add_argument("--gate-games", type=int, default=200, help="ゲーティングの対戦数")
     parser.add_argument("--gate-threshold", type=float, default=0.55, help="best を更新する勝率 (0 なら常に更新)")
     parser.add_argument("--best-patience", type=int, default=10,
@@ -187,7 +225,7 @@ def main():
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
     from match import apply_cpu_affinity
-    from az.model import build_model, save_checkpoint
+    from az.model import build_model, load_checkpoint, save_checkpoint, with_oracle
 
     run = Path(args.run).resolve()
     (run / "checkpoints").mkdir(parents=True, exist_ok=True)
@@ -208,8 +246,17 @@ def main():
         if args.init:
             shutil.copy(args.init, first)
             _log(run, f"新規: 最初のネットワークとして {args.init} を使う")
+            if args.oracle_schedule != "off":
+                model, checkpoint_data = load_checkpoint(first)
+                if not model.config.get("oracle"):
+                    extra = {k: v for k, v in checkpoint_data.items() if k not in ("config", "state_dict")}
+                    save_checkpoint(first, with_oracle(model), **extra)
+                    _log(run, "oracle の入力 (公開カード) をネットワークに加えた (0 で初期化. 出力は変わらない)")
         else:
-            save_checkpoint(first, build_model({"arch": "token", "d_model": 128, "layers": 4, "heads": 4}))
+            config_new = {"arch": "token", "d_model": 128, "layers": 4, "heads": 4}
+            if args.oracle_schedule != "off":
+                config_new["oracle"] = True
+            save_checkpoint(first, build_model(config_new))
             _log(run, "新規: ランダムな初期値のネットワークから始める")
         state = {"generation": 0, "best": 0}
         (run / "config.json").write_text(json.dumps(vars(args), ensure_ascii=False, indent=2), encoding="utf-8")
@@ -224,6 +271,13 @@ def main():
         _log(run, f"fpu_reduction を自動で調節する: 今の値 {config['fpu_reduction']}, prior_agree の目標 "
                   f"{args.fpu_target} ± {args.fpu_band}, 1世代で ±{args.fpu_step}, 範囲 {args.fpu_min}〜{args.fpu_max}")
 
+    if args.oracle_schedule != "off":
+        _log(run, f"oracle guiding: 自己対戦でカードを公開する確率を {args.oracle_schedule} で下げ, "
+                  f"世代 {args.oracle_generations} で 0 にする")
+        if args.gate_threshold > 0:
+            _log(run, "oracle guiding ではゲーティングを行わない (ゲーティングの対戦は公開なしで, 自己対戦の条件と合わないため)")
+            args.gate_threshold = 0.0
+
     checkpoint = lambda g: run / "checkpoints" / f"gen_{g:04d}.pt"
     data_dir = lambda g: run / "data" / f"gen_{g:04d}"
 
@@ -232,6 +286,9 @@ def main():
         best = state["best"]
         row = {"generation": gen, "time": time.strftime("%Y-%m-%d %H:%M:%S")}
         _log(run, f"===== 世代 {gen} (自己対戦は世代 {best} のネットワーク) =====")
+        if args.oracle_schedule != "off":
+            config["oracle_visible"] = oracle_visible(args.oracle_schedule, gen, args.oracle_generations)
+            _log(run, f"oracle guiding: 見える割合 v = {config['oracle_visible']:.4f}")
 
         # 1. 自己対戦 (既にデータがあれば, 途中で止めた世代なので作り直す)
         memory = _gpu_memory()
@@ -245,6 +302,8 @@ def main():
         row.update(selfplay_games=stats["games"], positions=stats["positions"], selfplay_seconds=round(stats["seconds"]),
                    fpu_reduction="" if config["fpu_reduction"] is None else config["fpu_reduction"],
                    prior_agree=round(stats["prior_agree"], 4), policy_entropy=round(stats["policy_entropy"], 4))
+        if args.oracle_schedule != "off":
+            row.update(oracle_visible=round(config["oracle_visible"], 4), revealed=round(stats["revealed"], 3))
 
         # 2. 学習 (最新のネットワークから, 直近 window 世代分のデータで)
         window = [data_dir(g) for g in range(max(1, gen - args.window + 1), gen + 1) if data_dir(g).exists()]
@@ -254,7 +313,7 @@ def main():
             "data": [str(d) for d in window], "generation": gen, "epochs": args.epochs,
             "batch_size": args.train_batch_size, "lr": args.lr, "weight_decay": args.weight_decay,
             "value_weight": args.value_weight, "q_weight": args.q_weight, "hand_weight": args.hand_weight,
-            "device": args.device, "amp": args.amp})
+            "device": args.device, "amp": args.amp, "oracle": args.oracle_schedule != "off"})
         val = fit_result["val"] or {}
         row.update(train_seconds=round(time.perf_counter() - start), train_loss=round(fit_result["train_loss"], 4),
                    val_value_loss=round(val.get("value", float("nan")), 4),

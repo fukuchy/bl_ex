@@ -6,6 +6,8 @@
         actions (N,) int16       : 教師の選んだ手 (教師あり学習)
         policy  (N, 541) float16 : 探索の訪問回数の分布 π (自己対戦)
     任意で q (N,) float32       : 探索によるルートの価値 (価値の正解に混ぜられる)
+    任意で oracle (N, 60) int8, visible (N,) float32: oracle guiding の公開カードの符号と見える割合
+                                  (oracle=True のネットワークの入力に足す. 無ければ公開なしとして 0 を足す)
 
 自己対戦のデータによる学習 (az/loop.py からも呼ばれる):
     python -m az.train --data runs/az1/data/gen_0001 runs/az1/data/gen_0002 --init runs/az1/checkpoints/gen_0002.pt \\
@@ -65,7 +67,8 @@ def fit(model, dataset: dict, *, out, epochs: int = 1, batch_size: int = 1024, l
     extra: チェックポイントに一緒に保存する情報
     """
     import torch
-    from az.model import SymmetryAugmenter, default_device, hand_loss_sums, loss_fn, masked_log_softmax, save_checkpoint
+    from az.model import (SymmetryAugmenter, default_device, hand_loss_sums, loss_fn, masked_log_softmax,
+                          oracle_inputs, save_checkpoint)
 
     device = torch.device(device) if device else default_device()
     torch.manual_seed(seed)
@@ -95,6 +98,9 @@ def fit(model, dataset: dict, *, out, epochs: int = 1, batch_size: int = 1024, l
     data = dataset
     soft = "policy" in data
     n = len(data["values"])
+    use_oracle = bool(getattr(model, "config", {}).get("oracle"))
+    if use_oracle and "oracle" not in data:
+        data = {**data, "oracle": np.zeros((n, F.NUM_CARDS), dtype=np.int8), "visible": np.zeros(n, dtype=np.float32)}
     values = data["values"].astype(np.float32)
     if q_weight > 0 and "q" in data:
         values = (1 - q_weight) * values + q_weight * data["q"].astype(np.float32)
@@ -121,6 +127,9 @@ def fit(model, dataset: dict, *, out, epochs: int = 1, batch_size: int = 1024, l
             subset["actions"] = torch.as_tensor(data["actions"][idx].astype(np.int64), device=device)
         if use_hand:
             subset["opp_hand"] = torch.as_tensor(data["opp_hand"][idx], device=device)
+        if use_oracle:
+            subset["oracle"] = torch.as_tensor(data["oracle"][idx], device=device)
+            subset["visible"] = torch.as_tensor(data["visible"][idx], device=device)
         return subset
 
     train_set, val_set = to_device(np.flatnonzero(~is_val)), to_device(np.flatnonzero(is_val))
@@ -131,14 +140,17 @@ def fit(model, dataset: dict, *, out, epochs: int = 1, batch_size: int = 1024, l
     augmenter = SymmetryAugmenter(device) if augment else None
 
     def batch_tensors(subset, idx):
-        planes = subset["planes"][idx].float()
+        planes, scalars = subset["planes"][idx].float(), subset["scalars"][idx]
+        if use_oracle:      # 公開カードの面と見える割合を足す (対称変換は足したあとの入力にまとめて施す)
+            extra_planes, extra_scalars = oracle_inputs(subset["oracle"][idx], subset["visible"][idx])
+            planes, scalars = torch.cat([planes, extra_planes], 1), torch.cat([scalars, extra_scalars], 1)
         if soft:
             policy = subset["policy"][idx].float()
         else:
             policy = torch.zeros(len(idx), F.NUM_ACTIONS, device=device)
             policy.scatter_(1, subset["actions"][idx][:, None], 1.0)
         hand = subset["opp_hand"][idx] if use_hand else None
-        return planes, subset["scalars"][idx], policy, subset["masks"][idx], subset["values"][idx], hand
+        return planes, scalars, policy, subset["masks"][idx], subset["values"][idx], hand
 
     @torch.no_grad()
     def evaluate(subset):

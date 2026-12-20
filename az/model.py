@@ -12,6 +12,9 @@ TokenNet (arch="token", 既定): カードとフラッグをトークンとし�
     → 相手の手札の予測 (補助の出力, hand_head=True のときだけ. 学習を助けるためのもので, 探索では使わない):
             各カードのトークンから「相手の手札にある」ロジットを出す (一様な確率のロジットに足す残差).
             forward_with_hand で求める. forward (推論) は方策と価値だけを返す
+    → oracle=True (az14 の oracle guiding) なら, カードのトークンに公開カードの面 4 個 (features.py の面 20〜23),
+            全体のトークンに見える割合 v を足す. 20 面 / 41 個の入力を渡すと, 公開なし (0) を足して使う.
+            with_oracle で既存のネットワークに足すときは, 足した入力の重みを 0 で初期化する
     アテンションで「同じ色・連番」などのカード同士の関係を直接学べ, 方策の計算も全てのカード・フラッグで
     同じ重みを使うので, 全結合だけのネットワークより少ないデータで汎化しやすい.
 
@@ -69,28 +72,59 @@ class BattleLineNet(nn.Module):
         return self.policy_head(x), torch.tanh(self.value_head(x)).squeeze(-1)
 
 
-_CARD_FEATURES = F.NUM_PLANES + F.NUM_COLORS + F.NUM_RANKS        # 所在 20 + 色 6 + 数字 10
+_IDENTITY_FEATURES = F.NUM_COLORS + F.NUM_RANKS                     # 色 6 + 数字 10
 _FLAG_FEATURES = 4 + F.NUM_FLAGS + 2                                # 確保者・先に完成 4 + 位置 9 + 枚数 2
-_GLOBAL_FEATURES = F.NUM_SCALARS - F.SCALAR_DECK                    # 山札の枚数など 5
+
+
+def input_sizes(model: nn.Module) -> tuple:
+    """ネットワークの入力の (planes の面の数, scalars の数). oracle=True なら oracle の分を含む"""
+    if getattr(model, "config", {}).get("oracle"):
+        return F.NUM_PLANES + F.NUM_ORACLE_PLANES, F.NUM_SCALARS + F.NUM_ORACLE_SCALARS
+    return F.NUM_PLANES, F.NUM_SCALARS
+
+
+def pad_inputs(planes: torch.Tensor, scalars: torch.Tensor, num_planes: int, num_scalars: int) -> tuple:
+    """入力の面・値が足りなければ, 後ろに 0 を足す (oracle=True のネットワークに公開なしの入力を渡す場合)"""
+    b = planes.shape[0]
+    if planes.shape[1] < num_planes:
+        planes = torch.cat([planes, planes.new_zeros(b, num_planes - planes.shape[1], *planes.shape[2:])], 1)
+    if scalars.shape[1] < num_scalars:
+        scalars = torch.cat([scalars, scalars.new_zeros(b, num_scalars - scalars.shape[1])], 1)
+    return planes, scalars
+
+
+def oracle_inputs(codes: torch.Tensor, visible: torch.Tensor) -> tuple:
+    """oracle の符号 (B, 60) と見える割合 (B,) から, 足す入力 ((B, 4, 6, 10), (B, 1)) を作る
+    (features.oracle_planes と同じ計算を GPU で行う)"""
+    codes = codes.long()
+    in_deck = codes >= F.ORACLE_DECK
+    k = (codes - F.ORACLE_DECK).float()
+    planes = torch.stack([(codes == F.ORACLE_HAND).float(), in_deck.float(),
+                          torch.where(in_deck, 1.0 - k / (F.NUM_CARDS - 2 * F.HAND_SIZE), torch.zeros_like(k)),
+                          (in_deck & (torch.remainder(k, 2) == 0)).float()], 1)
+    return planes.reshape(codes.shape[0], F.NUM_ORACLE_PLANES, *F.PLANE_SHAPE), visible.float()[:, None]
 
 
 class TokenNet(nn.Module):
     """カードとフラッグをトークンとして扱う Transformer のネットワーク (入出力は BattleLineNet と同じ)"""
 
     def __init__(self, d_model: int = DEFAULT_TOKEN_CONFIG["d_model"], layers: int = DEFAULT_TOKEN_CONFIG["layers"],
-                 heads: int = DEFAULT_TOKEN_CONFIG["heads"], hand_head: bool = False):
+                 heads: int = DEFAULT_TOKEN_CONFIG["heads"], hand_head: bool = False, oracle: bool = False):
         super().__init__()
         self.config = {"arch": "token", "d_model": d_model, "layers": layers, "heads": heads}
         if hand_head:
             self.config["hand_head"] = True
+        if oracle:
+            self.config["oracle"] = True
+        self.num_planes, self.num_scalars = input_sizes(self)
         # カードの色と数字, フラッグの位置の one-hot (定数)
         cards = torch.arange(F.NUM_CARDS)
         self.register_buffer("card_identity", torch.cat([TF.one_hot(cards // F.NUM_RANKS, F.NUM_COLORS),
                                                          TF.one_hot(cards % F.NUM_RANKS, F.NUM_RANKS)], 1).float())
         self.register_buffer("flag_position", torch.eye(F.NUM_FLAGS))
-        self.card_embed = nn.Linear(_CARD_FEATURES, d_model)
+        self.card_embed = nn.Linear(self.num_planes + _IDENTITY_FEATURES, d_model)
         self.flag_embed = nn.Linear(_FLAG_FEATURES, d_model)
-        self.global_embed = nn.Linear(_GLOBAL_FEATURES, d_model)
+        self.global_embed = nn.Linear(self.num_scalars - F.SCALAR_DECK, d_model)
         layer = nn.TransformerEncoderLayer(d_model, heads, dim_feedforward=2 * d_model, dropout=0.0,
                                            batch_first=True, norm_first=True)
         self.encoder = nn.TransformerEncoder(layer, layers, enable_nested_tensor=False)
@@ -107,13 +141,14 @@ class TokenNet(nn.Module):
 
     def tokens(self, planes: torch.Tensor, scalars: torch.Tensor) -> torch.Tensor:
         b = planes.shape[0]
-        location = planes.reshape(b, F.NUM_PLANES, F.NUM_CARDS).transpose(1, 2)            # (B, 60, 20)
+        planes, scalars = pad_inputs(planes, scalars, self.num_planes, self.num_scalars)
+        location = planes.reshape(b, self.num_planes, F.NUM_CARDS).transpose(1, 2)          # (B, 60, 20 or 24)
         card = torch.cat([location, self.card_identity.expand(b, -1, -1)], 2)
         flag_scalars = scalars[:, :F.SCALAR_DECK].reshape(b, 4, F.NUM_FLAGS).transpose(1, 2)  # (B, 9, 4)
         counts = torch.stack([location[:, :, F.PLANE_MY_FLAG:F.PLANE_OPP_FLAG].sum(1),
-                              location[:, :, F.PLANE_OPP_FLAG:].sum(1)], 2) / 3.0           # (B, 9, 2)
+                              location[:, :, F.PLANE_OPP_FLAG:F.NUM_PLANES].sum(1)], 2) / 3.0  # (B, 9, 2)
         flag = torch.cat([flag_scalars, self.flag_position.expand(b, -1, -1), counts], 2)
-        glob = scalars[:, F.SCALAR_DECK:].unsqueeze(1)                                        # (B, 1, 5)
+        glob = scalars[:, F.SCALAR_DECK:].unsqueeze(1)                                        # (B, 1, 5 or 6)
         return torch.cat([self.card_embed(card), self.flag_embed(flag), self.global_embed(glob)], 1)
 
     def forward(self, planes: torch.Tensor, scalars: torch.Tensor):
@@ -148,13 +183,31 @@ def with_hand_head(model: nn.Module) -> nn.Module:
     return new.to(next(model.parameters()).device).train(model.training)
 
 
+def with_oracle(model: nn.Module) -> nn.Module:
+    """TokenNet に oracle の入力 (公開カードの面 4 個と見える割合) を足したネットワークを返す (既にあればそのまま).
+    足した入力の重みは 0 で初期化するので, 出力は元のネットワークと同じ"""
+    if model.config.get("arch") != "token":
+        raise ValueError("oracle の入力は TokenNet (arch=token) だけで使える")
+    if model.config.get("oracle"):
+        return model
+    new = build_model({**model.config, "oracle": True})
+    state = dict(model.state_dict())
+    w = state["card_embed.weight"]
+    state["card_embed.weight"] = torch.cat([w[:, :F.NUM_PLANES], w.new_zeros(w.shape[0], F.NUM_ORACLE_PLANES),
+                                            w[:, F.NUM_PLANES:]], 1)
+    w = state["global_embed.weight"]
+    state["global_embed.weight"] = torch.cat([w, w.new_zeros(w.shape[0], F.NUM_ORACLE_SCALARS)], 1)
+    new.load_state_dict(state)
+    return new.to(next(model.parameters()).device).train(model.training)
+
+
 def hand_prior(planes: torch.Tensor, scalars: torch.Tensor) -> tuple:
     """相手の手札の予測の基準: (見えないカードのマスク (B, 60), 一様な確率のロジット (B,), 予測する局面か (B,)).
 
     一様な確率 = 相手の手札の枚数 k / 見えないカードの枚数 u. 相手の手札が全て決まる局面 (k = 0 または k = u) は除く
     """
     b = planes.shape[0]
-    unseen = planes.reshape(b, F.NUM_PLANES, F.NUM_CARDS)[:, F.PLANE_UNSEEN] > 0.5
+    unseen = planes.reshape(b, -1, F.NUM_CARDS)[:, F.PLANE_UNSEEN] > 0.5
     u = unseen.sum(1).float()
     k = torch.round(scalars[:, F.SCALAR_OPP_HAND].float() * F.HAND_SIZE)
     valid = (k > 0) & (k < u)
@@ -239,13 +292,13 @@ class SymmetryAugmenter:
 
     def __call__(self, planes, scalars, policy, mask, generator: torch.Generator | None = None, cards=None):
         """cards: カードごとの値 (B, 60) (相手の手札など). 指定すると, 同じ変換を施して最後に加えて返す"""
-        b = planes.shape[0]
+        b, c = planes.shape[0], planes.shape[1]        # c: 面の数 (oracle の面を含めば 24)
         sym = torch.randint(self.count, (b,), device=planes.device, generator=generator)
-        flat = planes.reshape(b, F.NUM_PLANES, F.NUM_CARDS)
-        flat = flat.gather(1, self.tables["channel"][sym][:, :, None].expand(b, F.NUM_PLANES, F.NUM_CARDS))
-        flat = flat.gather(2, self.tables["card"][sym][:, None, :].expand(b, F.NUM_PLANES, F.NUM_CARDS))
+        flat = planes.reshape(b, c, F.NUM_CARDS)
+        flat = flat.gather(1, self.tables["channel"][sym][:, :c, None].expand(b, c, F.NUM_CARDS))
+        flat = flat.gather(2, self.tables["card"][sym][:, None, :].expand(b, c, F.NUM_CARDS))
         action = self.tables["action"][sym]
-        out = (flat.reshape(planes.shape), scalars.gather(1, self.tables["scalar"][sym]),
+        out = (flat.reshape(planes.shape), scalars.gather(1, self.tables["scalar"][sym][:, :scalars.shape[1]]),
                policy.gather(1, action), mask.gather(1, action))
         if cards is not None:
             out += (cards.gather(1, self.tables["card"][sym]),)
