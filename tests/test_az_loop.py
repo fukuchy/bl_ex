@@ -92,7 +92,9 @@ def test_loop_with_oracle_schedule(tmp_path, monkeypatch):
     loop.main()
     with open(run / "log.csv", newline="", encoding="utf-8") as f:
         rows = list(csv.DictReader(f))
-    assert [float(r["oracle_visible"]) for r in rows] == pytest.approx([1.0, 1 - math.log(2) / math.log(3), 0.0])
+    # log.csv は小数第 4 位に丸めて記録する
+    assert [float(r["oracle_visible"]) for r in rows] == pytest.approx([1.0, 1 - math.log(2) / math.log(3), 0.0],
+                                                                       abs=1e-4)
     assert float(rows[0]["revealed"]) > 0 and float(rows[2]["revealed"]) == 0
     assert all(r["gate_rate"] == "" for r in rows) and [r["best"] for r in rows] == ["1", "2", "3"]
     for gen in range(4):
