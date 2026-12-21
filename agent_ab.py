@@ -94,8 +94,20 @@ def _negamax(state, depth: int, alpha: float, beta: float, ply: int) -> float:
     return best
 
 
+# PyBL に C++ 版のアルファベータ法 (pybl.alphabeta_search) があれば使う. 結果は下の Python 版と同じ
+_FAST = hasattr(pybl, "alphabeta_search")
+
+
 def _search_root(state, depth: int):
     """state の手番のプレイヤーの最善手と評価値を返す"""
+    if _FAST:
+        move, value = pybl.alphabeta_search(state, depth, WIN_SCORE, CLAIMED_FLAG_SCORE, FLAG_DIFF_LIMIT)
+        return int(move), value
+    return _search_root_py(state, depth)
+
+
+def _search_root_py(state, depth: int):
+    """_search_root の Python 版 (C++ 版の無い古い PyBL 用. C++ 版と結果が一致することをテストで確かめる)"""
     best_move, alpha = None, -math.inf
     for move in _ordered_moves(state, state.get_legal_moves()):
         state.play(move)
